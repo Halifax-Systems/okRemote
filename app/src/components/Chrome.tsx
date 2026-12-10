@@ -39,6 +39,7 @@ export function TopBar() {
       { label: 'Audit log…', run: () => openDialog('audit', {}) },
       { sep: true },
       { label: 'Settings…', run: () => openDialog('settings') },
+      { label: 'Check for updates…', run: () => openDialog('about', { check: true }) },
       { label: 'About okRemote', run: () => openDialog('about') },
     ] } });
   };

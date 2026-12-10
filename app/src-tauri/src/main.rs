@@ -4,6 +4,7 @@ mod rdp;
 mod ssh;
 mod state;
 mod tunnel;
+mod update;
 
 use state::*;
 use std::collections::HashMap;
@@ -61,7 +62,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::app_info, commands::settings_get, commands::settings_save, commands::startup_requests,
+            commands::app_info, commands::update_check, commands::settings_get, commands::settings_save, commands::startup_requests,
             commands::default_vault_path, commands::quick_parse, commands::prompt_respond,
             commands::ws_list, commands::ws_create, commands::ws_open, commands::ws_unlock, commands::ws_lock,
             commands::ws_lock_all, commands::ws_close, commands::ws_snapshot, commands::ws_rename,

@@ -4,6 +4,7 @@ import { call, errText, isApiError } from '../api';
 import {
   applyTerminalSettings, bindingFor, startTunnelProfile, refreshTunnels, chooseVaultFile, closeDialog, comboOf, createWorkspace, DEFAULT_KEYS, folderPath, loadSnapshot, openDialog,
   openVaultFromPath, pickSavePath, respondPrompt, toast, toastError, unlockWorkspace, updateSettings, snapOf,
+  checkForUpdates, openReleasePage,
 } from '../actions';
 import { Field, Icon, Modal, hint } from '../ui';
 import { BUILTIN_SCHEMES, findScheme } from '../schemes';
@@ -28,7 +29,7 @@ export function Dialogs() {
     case 'profiles': return <ProfilesDialog ws={p.ws} />;
     case 'hostkeys': return <HostKeysDialog />;
     case 'audit': return <AuditDialog ws={p.ws} />;
-    case 'about': return <AboutDialog />;
+    case 'about': return <AboutDialog check={!!p?.check} />;
   }
   return null;
 }
@@ -318,6 +319,9 @@ function SettingsDialog() {
             <Field label="Pinned workspace" hint="Always opens first and is listed at the top of the tree."><select value={s.pinned_workspace ?? ''} onChange={(e) => set({ pinned_workspace: e.target.value || null })}><option value="">None</option>{known.map((p) => <option key={p} value={p}>{p}</option>)}</select></Field>
             <Field label="Restore tabs from the last session"><select value={s.restore_tabs} onChange={(e) => set({ restore_tabs: e.target.value as any })}><option value="ask">Offer on the welcome screen</option><option value="always">Always</option><option value="never">Never</option></select></Field>
             <label className="check"><input type="checkbox" checked={s.confirm_tab_close} onChange={(e) => set({ confirm_tab_close: e.target.checked })} /> Ask before closing a connected tab</label>
+            <label className="check"><input type="checkbox" checked={!!s.check_updates_on_startup} onChange={(e) => set({ check_updates_on_startup: e.target.checked })} /> Check for updates when okRemote starts</label>
+            <label className="check"><input type="checkbox" checked={s.update_include_prereleases !== false} onChange={(e) => set({ update_include_prereleases: e.target.checked })} /> Include pre-releases when checking for updates</label>
+            <div className="dim small">Update checks ask GitHub for the list of okRemote releases. Nothing is downloaded or installed automatically.</div>
           </>)}
           {page === 'Appearance' && (<>
             <Field label="Theme"><select value={s.theme} onChange={(e) => set({ theme: e.target.value as any })}><option value="system">Follow the system</option><option value="light">Light</option><option value="dark">Dark</option></select></Field>
@@ -592,11 +596,24 @@ function AuditDialog({ ws: initial }: { ws?: string }) {
   );
 }
 
-function AboutDialog() {
+function AboutDialog({ check: checkNow }: { check: boolean }) {
   const info = useStore((s) => s.info);
+  const update = useStore((s) => s.update);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const check = async () => {
+    setChecking(true); setError(null);
+    try { await checkForUpdates(); } catch (e) { setError(errText(e)); } finally { setChecking(false); }
+  };
+  useEffect(() => { if (checkNow) void check(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <Modal title="About okRemote" onClose={closeDialog} footer={<button onClick={closeDialog}>Close</button>}>
+    <Modal title="About okRemote" onClose={closeDialog}
+      footer={<><button disabled={checking} onClick={() => void check()}>{checking ? 'Checking…' : 'Check for updates'}</button><span className="spacer" /><button onClick={closeDialog}>Close</button></>}>
       <b>okRemote {info?.version} ({info?.platform})</b>
+      {error && <div className="danger-text">Could not check for updates: {error}</div>}
+      {!error && update && (update.newer
+        ? <div className="inline"><span>Version {update.latest}{update.prerelease ? ' (pre-release)' : ''} is available{update.published_at ? `, released ${update.published_at.slice(0, 10)}` : ''}.</span><button className="primary sm" onClick={() => void openReleasePage(update.url).catch(toastError)}>Download…</button></div>
+        : <div className="dim2">{update.latest ? `You have the latest version (${update.latest}).` : 'No published releases were found.'}</div>)}
       <div>Codename build. Connection manager for SSH, RDP, VNC and web sessions.</div>
       <div className="codebox selectable">{info?.config_dir}</div>
       {info?.portable && <span className="badge">Portable mode</span>}

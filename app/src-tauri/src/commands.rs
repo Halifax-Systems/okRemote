@@ -48,6 +48,14 @@ pub async fn app_info(st: S<'_>) -> CmdResult<Value> {
     }))
 }
 
+/// Compares the running version with the newest GitHub release. Only runs when the user asks,
+/// or at startup if they turned that on in Settings.
+#[tauri::command]
+pub async fn update_check(st: S<'_>) -> CmdResult<crate::update::UpdateInfo> {
+    let include_pre = st.settings_get().get("update_include_prereleases").and_then(Value::as_bool).unwrap_or(true);
+    crate::update::check(include_pre).await
+}
+
 #[tauri::command]
 pub async fn settings_get(st: S<'_>) -> CmdResult<Value> { Ok(st.settings_get()) }
 

@@ -81,7 +81,7 @@ pub fn default_settings() -> Value {
         "theme": "system", "accent": "#9fcdba", "density": "comfortable", "ui_scale": 1,
         "startup_mode": "last", "pinned_workspace": null, "recent_workspaces": [], "last_open_workspaces": [],
         "auto_lock_minutes": 15, "lock_on_sleep": true, "confirm_tab_close": true, "backup_retention": 10,
-        "clipboard_clear_seconds": 30,
+        "clipboard_clear_seconds": 30, "check_updates_on_startup": false, "update_include_prereleases": true,
         "terminal": {
             "fontFamily": default_font(), "fontSize": 13, "fontWeight": "normal", "lineHeight": 1.15,
             "scheme": "OkRemote Dark", "cursorStyle": "block", "cursorBlink": true, "scrollback": 10000,
