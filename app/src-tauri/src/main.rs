@@ -10,15 +10,22 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use tauri::Manager;
 
-pub fn config_dir() -> std::path::PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("portable").exists() || dir.join("okremote.portable").exists() { return dir.join("data"); }
-        }
-    }
-    dirs::config_dir().unwrap_or_else(|| ".".into()).join("OkRemote")
+/// Portable mode: a file named `portable` or `okremote.portable` next to the executable keeps
+/// settings, backups and logs in a `data` folder beside it instead of the user's config folder.
+fn portable_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    (dir.join("portable").exists() || dir.join("okremote.portable").exists()).then(|| dir.join("data"))
 }
 
+pub fn is_portable() -> bool { portable_dir().is_some() }
+
+/// Where settings, device host keys, backups and logs are kept.
+pub fn config_dir() -> std::path::PathBuf {
+    portable_dir().unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| ".".into()).join("OkRemote"))
+}
+
+/// Vault paths passed as `--workspace <path>`, `--workspace=<path>`, `-w <path>` or a bare `*.okvault` argument.
 fn startup_paths() -> Vec<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = vec![];
@@ -71,7 +78,7 @@ fn main() {
             commands::hostkeys_list, commands::hostkey_delete, commands::audit_list, commands::audit_export_csv,
             commands::import_preview, commands::import_commit, commands::export_json,
             commands::session_open, commands::session_write, commands::session_resize, commands::session_close,
-            commands::sessions_list, commands::launch_external,
+            commands::launch_external,
             commands::rdp_open, commands::rdp_input, commands::rdp_close, commands::tunnel_start, commands::tunnel_stop, commands::forward_stop, commands::tunnels_status,
         ])
         .build(tauri::generate_context!())

@@ -1,4 +1,4 @@
-//! Shared SSH transports, forwards and health monitoring (spec section 11).
+//! Shared SSH transports, forwards and health monitoring.
 use crate::ssh::{connect_handle, Handler, RemoteMap, Resolved};
 use crate::state::*;
 use ok_model::Forward;
@@ -31,7 +31,8 @@ pub struct Transport {
     users: AtomicUsize,
     idle_since: Mutex<Option<Instant>>,
     remote: RemoteMap,
-    remote_fwds: Mutex<Vec<(String, u32, (String, u16))>>,
+    /// Remote forwards (bind address, port) to request again after a reconnect.
+    remote_fwds: Mutex<Vec<(String, u32)>>,
     connect_lock: tokio::sync::Mutex<()>,
     reconnecting: AtomicBool,
 }
@@ -92,7 +93,7 @@ async fn connect_chain(state: &AppState, t: &Arc<Transport>) -> CmdResult<()> {
     // re-request remote forwards after a (re)connect
     if let Some(last) = hops.last() {
         let fw = t.remote_fwds.lock().unwrap().clone();
-        for (addr, port, _) in fw { let _ = last.tcpip_forward(addr, port).await; }
+        for (addr, port) in fw { let _ = last.tcpip_forward(addr, port).await; }
     }
     *t.hops.write().await = hops;
     set_health(state, t, Health::Up);
@@ -145,7 +146,7 @@ pub async fn start_forward(state: &AppState, t: &Arc<Transport>, spec: &Forward,
             let port = h.tcpip_forward(addr.to_string(), *remote_bind_port as u32).await.map_err(|_| CmdErr::new("tunnel", "server refused remote forward"))?;
             let port = if *remote_bind_port == 0 { port } else { *remote_bind_port as u32 };
             t.remote.lock().unwrap().insert(port, (local_host.clone(), *local_port));
-            t.remote_fwds.lock().unwrap().push((addr.to_string(), port, (local_host.clone(), *local_port)));
+            t.remote_fwds.lock().unwrap().push((addr.to_string(), port));
             ("remote", format!("{addr}:{port} (server)"), format!("{local_host}:{local_port}"), port as u16, Some((addr.to_string(), port)))
         }
     };
@@ -227,7 +228,7 @@ pub async fn stop_forward(state: &AppState, id: &str) {
         let _ = f.cancel.send(true);
         if let Some((addr, port)) = &f.remote {
             f.transport.remote.lock().unwrap().remove(port);
-            f.transport.remote_fwds.lock().unwrap().retain(|(a, p, _)| !(a == addr && p == port));
+            f.transport.remote_fwds.lock().unwrap().retain(|(a, p)| !(a == addr && p == port));
             if let Some(h) = f.transport.last().await { let _ = h.cancel_tcpip_forward(addr.clone(), *port).await; }
         }
     }
@@ -267,7 +268,7 @@ pub fn start_monitor(state: AppState) {
                 let users = t.users.load(Ordering::SeqCst);
                 let up = matches!(t.health(), Health::Up);
                 if users == 0 {
-                    let idle = t.idle_since.lock().unwrap().map_or(false, |i| i.elapsed() > Duration::from_secs(60));
+                    let idle = t.idle_since.lock().unwrap().is_some_and(|i| i.elapsed() > Duration::from_secs(60));
                     if up && idle { t.hops.write().await.clear(); set_health(&state, &t, Health::Idle); }
                 } else if up && t.last().await.is_none() && !t.reconnecting.swap(true, Ordering::SeqCst) {
                     let (st, t2) = (state.clone(), t.clone());

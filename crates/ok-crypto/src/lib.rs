@@ -1,4 +1,9 @@
-//! Key hierarchy and sealed values (spec section 4).
+//! Key hierarchy and sealed values.
+//!
+//! A random 32-byte vault key encrypts every secret. The vault key is stored wrapped (encrypted)
+//! with a key-encryption key derived from the passphrase with Argon2id. Each sealed value is
+//! XChaCha20-Poly1305 with a random nonce, and its associated data binds it to the row and field
+//! it belongs to, so a ciphertext copied to another row fails to decrypt.
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, XChaCha20Poly1305, XNonce};
@@ -80,7 +85,7 @@ pub fn derive_kek(passphrase: &str, p: &KdfParams) -> Result<Key, CryptoError> {
     Ok(k)
 }
 
-/// Pick t_cost so one derivation takes ~300 ms here, clamped to 3..=12 (4.1).
+/// Pick t_cost so one derivation takes ~300 ms here, clamped to 3..=12.
 pub fn calibrate() -> KdfParams {
     let probe = KdfParams::new(3);
     let start = Instant::now();
@@ -90,6 +95,7 @@ pub fn calibrate() -> KdfParams {
     KdfParams { t_cost: t.clamp(3, 12) as u32, ..probe }
 }
 
+/// Associated data that ties a sealed value to its owner record and field name.
 pub fn aad(owner_id: &str, field: &str) -> Vec<u8> {
     let mut v = owner_id.as_bytes().to_vec();
     v.push(0);
@@ -97,6 +103,7 @@ pub fn aad(owner_id: &str, field: &str) -> Vec<u8> {
     v
 }
 
+/// Encrypts `plaintext` and returns `xc20p:v1:` followed by base64(nonce || ciphertext).
 pub fn seal(key: &Key, plaintext: &[u8], aad: &[u8]) -> String {
     let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let mut nonce = [0u8; 24];
@@ -109,6 +116,7 @@ pub fn seal(key: &Key, plaintext: &[u8], aad: &[u8]) -> String {
     format!("{SEAL_PREFIX}{}", B64.encode(blob))
 }
 
+/// Reverses [`seal`]. Fails with [`CryptoError::Auth`] for a wrong key or mismatched `aad`.
 pub fn open(key: &Key, sealed: &str, aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let rest = sealed.strip_prefix(SEAL_PREFIX).ok_or_else(|| CryptoError::Format("missing prefix".into()))?;
     let blob = B64.decode(rest).map_err(|e| CryptoError::Format(e.to_string()))?;
@@ -121,6 +129,7 @@ pub fn open(key: &Key, sealed: &str, aad: &[u8]) -> Result<Vec<u8>, CryptoError>
         .map_err(|_| CryptoError::Auth)
 }
 
+/// 128 random bits as lowercase hex, used for session and prompt identifiers.
 pub fn random_token() -> String {
     let mut b = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut b);

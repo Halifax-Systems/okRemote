@@ -1,4 +1,4 @@
-//! Embedded RDP client engine (spec section 9): connect, sign in, decode, pump input.
+//! Embedded RDP client engine: connect, sign in, decode, pump input.
 use crate::state::*;
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use sspi::generator::NetworkRequest;
@@ -66,8 +66,11 @@ fn friendly(e: &str) -> String {
     } else { format!("connection failed: {e}") }
 }
 
+/// Resolves once with the negotiated desktop size, or with the reason the connection failed.
+pub type FirstResult = oneshot::Receiver<Result<(u16, u16), String>>;
+
 /// Runs the engine on its own OS thread with a single-threaded runtime. The first result tells the caller whether the connection was made.
-pub fn spawn(state: AppState, p: RdpParams, out: Channel<InvokeResponseBody>, rx: mpsc::UnboundedReceiver<RdpIn>) -> (oneshot::Receiver<Result<(u16, u16), String>>, std::thread::JoinHandle<()>) {
+pub fn spawn(state: AppState, p: RdpParams, out: Channel<InvokeResponseBody>, rx: mpsc::UnboundedReceiver<RdpIn>) -> (FirstResult, std::thread::JoinHandle<()>) {
     let (first_tx, first_rx) = oneshot::channel();
     let th = std::thread::Builder::new().name("rdp".into()).spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
@@ -221,10 +224,7 @@ async fn run(state: &AppState, p: RdpParams, out: &Channel<InvokeResponseBody>, 
                     RdpIn::Resize { width, height } => {
                         // The server may not support display control yet; the request is then dropped.
                         let (w, h) = MonitorLayoutEntry::adjust_display_size(width.max(200), height.max(200));
-                        match stage.encode_resize(w, h, None, None) {
-                            Some(Ok(frame)) => { writer.write_all(&frame).await.map_err(|e| format!("write: {e}"))?; }
-                            _ => {}
-                        }
+                        if let Some(Ok(frame)) = stage.encode_resize(w, h, None, None) { writer.write_all(&frame).await.map_err(|e| format!("write: {e}"))?; }
                         continue;
                     }
                     RdpIn::Close => {

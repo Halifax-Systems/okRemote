@@ -1,4 +1,5 @@
-//! Importers (spec section 14): CSV, OpenSSH config, okRemote JSON. Parsing is in memory; nothing is written here.
+//! Importers for CSV, OpenSSH config, PuTTY sessions, RDCMan (.rdg) files and okRemote JSON exports.
+//! Parsing happens in memory; nothing is written to a vault here.
 use ok_model::*;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -140,7 +141,7 @@ pub fn parse_openssh(text: &str) -> Parsed {
         if let Some(k) = get("identityfile") { c.options.insert("key_file".into(), json!(k)); c.options.insert("auth_method".into(), json!("auto")); }
         if let Some(k) = get("serveraliveinterval").and_then(|v| v.parse::<i64>().ok()) { c.options.insert("keepalive_seconds".into(), json!(k)); }
         if let Some(u) = get("user") { c.has_secret = true; p.secrets.insert(c.id.clone(), Secret::default().with("username", &u)); }
-        if get("proxycommand").is_some() && first(kv, "proxycommand").is_some() { p.warn(alias, "ProxyCommand is not supported"); }
+        if first(kv, "proxycommand").is_some() { p.warn(alias, "ProxyCommand is not supported"); }
         applied_star |= first(&star, "user").is_some() || first(&star, "identityfile").is_some();
         alias_ids.insert(alias.clone(), c.id.clone());
         p.connections.push(c);
@@ -148,7 +149,7 @@ pub fn parse_openssh(text: &str) -> Parsed {
     if applied_star { p.info("Host *", "User and IdentityFile from 'Host *' were applied to every host"); }
     // ProxyJump chains and forwards
     let mut chain_profiles: HashMap<String, String> = HashMap::new();
-    for (idx, (alias, kv)) in concrete.iter().enumerate() {
+    for (alias, kv) in &concrete {
         let Some(jump) = first(kv, "proxyjump").filter(|j| !j.eq_ignore_ascii_case("none")) else { continue };
         let mut chain = vec![];
         for hop in jump.split(',').map(str::trim).filter(|h| !h.is_empty()) {
@@ -171,7 +172,6 @@ pub fn parse_openssh(text: &str) -> Parsed {
             id
         }).clone();
         if let Some(c) = p.connections.iter_mut().find(|c| Some(&c.id) == alias_ids.get(alias)) { c.options.insert("tunnel_profile".into(), json!(pid)); }
-        let _ = idx;
     }
     for (alias, kv) in &concrete {
         let mut fwds = vec![];
@@ -226,7 +226,7 @@ pub fn parse_json(text: &str) -> Result<Parsed, String> {
     while ordered.len() < folders.len() {
         let before = ordered.len();
         for f in &folders {
-            if !seen.contains(&f.id) && f.parent_id.as_ref().map_or(true, |x| seen.contains(x)) { seen.insert(f.id.clone()); ordered.push(f.clone()); }
+            if !seen.contains(&f.id) && f.parent_id.as_ref().is_none_or(|x| seen.contains(x)) { seen.insert(f.id.clone()); ordered.push(f.clone()); }
         }
         if ordered.len() == before { for f in &folders { if seen.insert(f.id.clone()) { let mut f = f.clone(); f.parent_id = None; ordered.push(f); } } }
     }
@@ -244,18 +244,8 @@ pub fn parse_json(text: &str) -> Result<Parsed, String> {
 
 // ------------------------------------------------------------------ PuTTY
 
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+/// A saved PuTTY session: its percent-encoded name and its settings.
+pub type PuttySession = (String, HashMap<String, String>);
 
 /// Sessions are (encoded name, settings). Pure so it can be tested without a registry or home folder.
 pub fn parse_putty(sessions: Vec<(String, HashMap<String, String>)>) -> Parsed {
@@ -277,7 +267,7 @@ pub fn parse_putty(sessions: Vec<(String, HashMap<String, String>)>) -> Parsed {
             c.options.insert("auth_method".into(), json!("auto"));
         }
         if let Some(n) = kv.get("PingIntervalSecs").and_then(|v| v.parse::<i64>().ok()).filter(|n| *n > 0) { c.options.insert("keepalive_seconds".into(), json!(n)); }
-        if kv.get("ProxyMethod").map_or(false, |m| m != "0") { p.warn(&name, "a proxy configuration was not imported"); }
+        if kv.get("ProxyMethod").is_some_and(|m| m != "0") { p.warn(&name, "a proxy configuration was not imported"); }
         if let Some(u) = user { c.has_secret = true; p.secrets.insert(c.id.clone(), Secret::default().with("username", &u)); }
         p.connections.push(c);
     }
@@ -290,7 +280,7 @@ fn parse_kv_file(text: &str) -> HashMap<String, String> {
 }
 
 /// Reads saved sessions from this computer: the registry on Windows, `~/.putty/sessions` elsewhere.
-pub fn load_putty() -> Result<Vec<(String, HashMap<String, String>)>, String> {
+pub fn load_putty() -> Result<Vec<PuttySession>, String> {
     #[cfg(windows)]
     {
         use winreg::{enums::HKEY_CURRENT_USER, RegKey};
@@ -454,7 +444,7 @@ mod tests {
         let c = &p.connections[0];
         assert_eq!((c.name.as_str(), c.port, c.notes.as_str()), ("SRV One", Some(3390), "db"));
         assert_eq!(p.secrets[&c.id].domain.as_deref(), Some("CORP"));
-        assert!(p.secrets.get(&p.connections[1].id).is_none());
+        assert!(!p.secrets.contains_key(&p.connections[1].id));
         assert!(p.report.iter().any(|r| r.message.contains("cannot be imported")));
         assert!(parse_rdg("<Other/>").is_err());
     }

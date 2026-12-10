@@ -28,7 +28,6 @@ impl From<StoreError> for CmdErr {
             StoreError::ReadOnly => Self::new("read_only", msg),
             StoreError::WrongPassphrase => Self::new("wrong_passphrase", msg),
             StoreError::NotAVault => Self::new("not_a_vault", msg),
-            StoreError::TooNew => Self::new("too_new", msg),
             StoreError::NotFound => Self::new("not_found", msg),
             StoreError::Invalid(_) => Self::new("invalid", msg),
             StoreError::Conflict(cur) => CmdErr { code: "conflict".into(), message: msg, detail: Some(cur) },
@@ -41,25 +40,27 @@ impl From<serde_json::Error> for CmdErr { fn from(e: serde_json::Error) -> Self 
 
 pub type CmdResult<T> = Result<T, CmdErr>;
 
+/// Input from the interface to a running SSH session.
 pub enum SessionInput { Data(Vec<u8>), Resize(u32, u32), Close }
 
-pub struct SessionHandle {
-    pub tx: mpsc::UnboundedSender<SessionInput>,
-    pub title: String,
-    pub ws: Option<String>,
-    pub conn_id: Option<String>,
-}
-
+/// An import that has been parsed and previewed but not yet written to a vault.
 pub struct PendingImport { pub parsed: ok_import::Parsed, pub source: String }
 
+
+/// Shared application state, managed by Tauri and cloned cheaply through [`AppState`].
 pub struct Inner {
     pub config_dir: PathBuf,
     pub settings: Mutex<Value>,
     pub vaults: Mutex<HashMap<String, Arc<Mutex<Vault>>>>,
-    pub sessions: Mutex<HashMap<String, SessionHandle>>,
+    /// Running SSH sessions by id.
+    pub sessions: Mutex<HashMap<String, mpsc::UnboundedSender<SessionInput>>>,
+    /// Questions waiting for an answer from the interface (host keys, passwords).
     pub prompts: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    /// Parsed imports by preview token.
     pub imports: Mutex<HashMap<String, PendingImport>>,
+    /// Vault files named on the command line or opened from the OS, not yet claimed by the interface.
     pub startup_paths: Mutex<Vec<String>>,
+    /// Running embedded RDP sessions by id.
     pub rdp: Mutex<HashMap<String, mpsc::UnboundedSender<crate::rdp::RdpIn>>>,
     pub tunnels: crate::tunnel::Manager,
     pub app: tauri::AppHandle,
@@ -79,8 +80,7 @@ pub fn default_settings() -> Value {
         "terminal": {
             "fontFamily": default_font(), "fontSize": 13, "fontWeight": "normal", "lineHeight": 1.15,
             "scheme": "OkRemote Dark", "cursorStyle": "block", "cursorBlink": true, "scrollback": 10000,
-            "opacity": 1, "bell": "visual", "copyOnSelect": false, "rightClickPaste": true,
-            "confirmMultilinePaste": true, "highlightRules": []
+            "bell": "visual", "copyOnSelect": false, "rightClickPaste": true, "confirmMultilinePaste": true
         },
         "custom_schemes": [], "keybindings": {}, "sidebar_width": 290, "sidebar_collapsed": false,
         "recents": [], "last_tabs": [], "restore_tabs": "ask", "expanded": []
@@ -103,9 +103,6 @@ pub fn merge_settings(stored: &Value) -> Value {
             } else {
                 b.insert(k.clone(), v.clone());
             }
-        }
-        if b.get("accent").and_then(Value::as_str).is_some_and(|a| a == "#3b82f6" || a == "#d97757") {
-            b.insert("accent".into(), json!("#9fcdba"));
         }
     }
     base
@@ -153,6 +150,7 @@ impl AppState {
     }
 }
 
+/// Writes through a temporary file and a rename, so readers never see a half-written file.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
     let tmp = path.with_extension("tmp");

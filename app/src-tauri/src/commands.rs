@@ -21,6 +21,13 @@ fn remember_key(ws: &str, key_b64: &str) -> CmdResult<()> {
     keychain(ws)?.set_password(key_b64).map_err(|e| CmdErr::new("keychain", e.to_string()))
 }
 
+/// Stores the vault key in the OS keychain. A failure is reported but does not undo the open or create.
+fn try_remember(st: &AppState, v: &Vault) {
+    if let Err(e) = v.export_key().map_err(CmdErr::from).and_then(|k| remember_key(&v.id, &k)) {
+        toast_err(st, &format!("The passphrase could not be remembered on this device: {}", e.message));
+    }
+}
+
 fn push_recent(st: &AppState, path: &str) {
     let mut s = st.settings.lock().unwrap();
     if let Some(a) = s.get_mut("recent_workspaces").and_then(Value::as_array_mut) {
@@ -36,8 +43,7 @@ fn push_recent(st: &AppState, path: &str) {
 pub async fn app_info(st: S<'_>) -> CmdResult<Value> {
     Ok(json!({
         "product": "okRemote", "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS,
-        "portable": crate::config_dir().ends_with("data"), "config_dir": st.config_dir.display().to_string(),
-        "logs_dir": st.config_dir.join("logs").display().to_string(), "vault_ext": "okvault",
+        "portable": crate::is_portable(), "config_dir": st.config_dir.display().to_string(),
     }))
 }
 
@@ -75,7 +81,7 @@ pub async fn prompt_respond(st: S<'_>, id: String, value: Value) -> CmdResult<()
 #[tauri::command]
 pub async fn ws_list(st: S<'_>) -> CmdResult<Vec<ok_store::WorkspaceInfo>> {
     let mut v: Vec<_> = st.vaults.lock().unwrap().values().map(|v| v.lock().unwrap().info()).collect();
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v.sort_by_key(|a| a.name.to_lowercase());
     Ok(v)
 }
 
@@ -91,7 +97,7 @@ pub async fn ws_create(st: S<'_>, path: String, name: String, passphrase: String
     let (p, n) = (PathBuf::from(&path), name.clone());
     let v = tokio::task::spawn_blocking(move || Vault::create(&p, &n, &passphrase)).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
     v.folder_save(Folder { id: new_id(), parent_id: None, name: "Example".into(), color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 0, version: 0 })?;
-    if remember { remember_key(&v.id, &v.export_key()?)?; }
+    if remember { try_remember(&st, &v); }
     Ok(register(&st, v))
 }
 
@@ -99,12 +105,12 @@ pub async fn ws_create(st: S<'_>, path: String, name: String, passphrase: String
 pub async fn ws_open(st: S<'_>, path: String, passphrase: Option<String>, remember: Option<bool>) -> CmdResult<ok_store::WorkspaceInfo> {
     if let Some(existing) = st.vaults.lock().unwrap().values().map(|v| v.lock().unwrap().info()).find(|i| i.path == path) { return Ok(existing); }
     let p = PathBuf::from(&path);
-    let mut v = Vault::open(&p, None)?;
+    let mut v = tokio::task::spawn_blocking(move || Vault::open(&p, None)).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
     let id = v.id.clone();
     if let Some(pass) = passphrase.filter(|s| !s.is_empty()) {
         let v2 = tokio::task::spawn_blocking(move || v.unlock(&pass).map(|_| v)).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
         v = v2;
-        if remember.unwrap_or(false) { remember_key(&id, &v.export_key()?)?; }
+        if remember.unwrap_or(false) { try_remember(&st, &v); }
     } else if let Ok(b64) = keychain(&id).and_then(|e| e.get_password().map_err(|e| CmdErr::new("keychain", e.to_string()))) {
         match ok_crypto::Key::from_base64(&b64).ok().map(|k| v.unlock_with_key(k)) {
             Some(Ok(())) => {}
@@ -120,10 +126,11 @@ pub async fn ws_unlock(st: S<'_>, id: String, passphrase: String, remember: bool
     let vault = st.vault(&id)?;
     let retention = st.setting_u64("backup_retention", 10) as usize;
     let dir = st.config_dir.clone();
+    let state = st.inner().clone();
     tokio::task::spawn_blocking(move || -> CmdResult<ok_store::WorkspaceInfo> {
         let mut v = vault.lock().unwrap();
         v.unlock(&passphrase)?;
-        if remember { remember_key(&v.id, &v.export_key()?)?; }
+        if remember { try_remember(&state, &v); }
         let _ = v.backup_rotating(&dir, retention);
         Ok(v.info())
     }).await.map_err(|e| CmdErr::new("error", e.to_string()))?
@@ -343,7 +350,7 @@ fn effective_secret(v: &Vault, owner: &str, id: &str) -> Result<Secret, ok_store
     Ok(s)
 }
 
-/// Writes a credential to the clipboard and clears it later if it is still there (17.2).
+/// Writes a credential to the clipboard and clears it later if it is still there.
 pub fn clipboard_with_clear(app: &tauri::AppHandle, value: String, seconds: u64) {
     let _ = app.clipboard().write_text(value.clone());
     if seconds == 0 { return; }
@@ -419,7 +426,7 @@ pub async fn audit_export_csv(st: S<'_>, ws: String, path: String) -> CmdResult<
 // ------------------------------------------------------------------ import / export
 
 #[tauri::command]
-pub async fn import_preview(st: S<'_>, kind: String, path: Option<String>, _password: Option<String>) -> CmdResult<Value> {
+pub async fn import_preview(st: S<'_>, kind: String, path: Option<String>) -> CmdResult<Value> {
     let read = |p: &Option<String>| -> CmdResult<String> {
         let p = p.as_ref().ok_or_else(|| CmdErr::new("import", "choose a file first"))?;
         let bytes = std::fs::read(p)?;
@@ -461,13 +468,13 @@ pub async fn import_commit(st: S<'_>, ws: String, token: String, parent: Option<
         let ids: std::collections::HashSet<&str> = p.folders.iter().map(|f| f.id.as_str()).collect();
         for f in &p.folders {
             let mut f = f.clone();
-            if f.parent_id.as_deref().map_or(true, |x| !ids.contains(x)) { f.parent_id = top.clone(); }
+            if f.parent_id.as_deref().is_none_or(|x| !ids.contains(x)) { f.parent_id = top.clone(); }
             f.version = 0;
             v.folder_save(f)?;
         }
         for c in &p.connections {
             let mut c = c.clone();
-            if c.folder_id.as_deref().map_or(true, |x| !ids.contains(x)) { c.folder_id = top.clone(); }
+            if c.folder_id.as_deref().is_none_or(|x| !ids.contains(x)) { c.folder_id = top.clone(); }
             c.version = 0;
             c.has_secret = false;
             let id = c.id.clone();
@@ -501,20 +508,20 @@ fn resolve_in(v: &Vault, snap: &Snapshot, ws: &str, id: &str) -> Result<ssh::Res
     let c = snap.connections.iter().find(|c| c.id == id).ok_or(ok_store::StoreError::NotFound)?;
     let secret = v.secret_effective(snap, id)?;
     Ok(ssh::Resolved { title: c.name.clone(), host: c.host.clone(), port: c.effective_port(), user: None, secret, options: snap.resolve_options(c),
-        ws: Some(ws.to_string()), conn_id: Some(id.to_string()), color: snap.inherited_color(c.folder_id.as_deref()) })
+        ws: Some(ws.to_string()), color: snap.inherited_color(c.folder_id.as_deref()) })
 }
 
 fn resolve(st: &AppState, t: &Target) -> CmdResult<ssh::Resolved> {
     if let Some(q) = &t.quick {
         let qt = parse_quick(q).map_err(|m| CmdErr::new("invalid", m))?;
         return Ok(ssh::Resolved { title: qt.name.clone(), port: qt.port.unwrap_or(qt.protocol.default_port()), host: qt.host, user: qt.user,
-            secret: Secret::default(), options: Default::default(), ws: None, conn_id: None, color: None });
+            secret: Secret::default(), options: Default::default(), ws: None, color: None });
     }
     let (ws, id) = (t.ws.clone().ok_or_else(|| CmdErr::new("invalid", "missing workspace"))?, t.conn_id.clone().ok_or_else(|| CmdErr::new("invalid", "missing connection"))?);
     st.with_vault(&ws, |v| { let snap = v.snapshot()?; resolve_in(v, &snap, &ws, &id) })
 }
 
-/// The shared transport this connection routes through, if its resolved options name a tunnel profile (11.2).
+/// The shared transport this connection routes through, if its resolved options name a tunnel profile.
 async fn route_for(st: &AppState, r: &ssh::Resolved) -> CmdResult<Option<std::sync::Arc<crate::tunnel::Transport>>> {
     let Some(pid) = r.options.get("tunnel_profile").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "none").map(String::from) else { return Ok(None) };
     let Some(ws) = r.ws.clone() else { return Ok(None) };
@@ -630,22 +637,18 @@ pub async fn rdp_close(st: S<'_>, id: String) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn session_write(st: S<'_>, id: String, data: Vec<u8>) -> CmdResult<()> {
-    if let Some(s) = st.sessions.lock().unwrap().get(&id) { let _ = s.tx.send(SessionInput::Data(data)); }
+    if let Some(tx) = st.sessions.lock().unwrap().get(&id) { let _ = tx.send(SessionInput::Data(data)); }
     Ok(())
 }
 #[tauri::command]
 pub async fn session_resize(st: S<'_>, id: String, cols: u32, rows: u32) -> CmdResult<()> {
-    if let Some(s) = st.sessions.lock().unwrap().get(&id) { let _ = s.tx.send(SessionInput::Resize(cols, rows)); }
+    if let Some(tx) = st.sessions.lock().unwrap().get(&id) { let _ = tx.send(SessionInput::Resize(cols, rows)); }
     Ok(())
 }
 #[tauri::command]
 pub async fn session_close(st: S<'_>, id: String) -> CmdResult<()> {
-    if let Some(s) = st.sessions.lock().unwrap().get(&id) { let _ = s.tx.send(SessionInput::Close); }
+    if let Some(tx) = st.sessions.lock().unwrap().get(&id) { let _ = tx.send(SessionInput::Close); }
     Ok(())
-}
-#[tauri::command]
-pub async fn sessions_list(st: S<'_>) -> CmdResult<Value> {
-    Ok(Value::Array(st.sessions.lock().unwrap().iter().map(|(id, s)| json!({"id": id, "title": s.title, "ws": s.ws, "conn_id": s.conn_id})).collect()))
 }
 
 // ------------------------------------------------------------------ tunnels
@@ -711,8 +714,11 @@ fn find_vnc_viewer() -> Option<std::path::PathBuf> {
     fixed.iter().map(std::path::PathBuf::from).find(|p| p.is_file())
 }
 
+/// Command-line arguments for FreeRDP 2 (`v3 == false`) or FreeRDP 3. `pw` means the password is sent on stdin.
+#[allow(clippy::too_many_arguments)]
 fn freerdp_args(host: &str, port: u16, user: &str, domain: Option<&str>, pw: bool, v3: bool, opts: &Options, name: &str) -> Vec<String> {
     let flag = |k: &str, d: bool| opts.get(k).and_then(Value::as_bool).unwrap_or(d);
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     let mut a = vec![format!("/v:{host}:{port}")];
     if !user.is_empty() { a.push(format!("/u:{user}")); }
     if let Some(d) = domain.filter(|d| !d.is_empty()) { a.push(format!("/d:{d}")); }
@@ -728,7 +734,9 @@ fn freerdp_args(host: &str, port: u16, user: &str, domain: Option<&str>, pw: boo
     if let Some(n) = opts.get("rdp_scale_factor").and_then(Value::as_u64).filter(|n| *n != 100) { a.push(format!("/scale-desktop:{n}")); }
     a.push(format!("/bpp:{}", opts.get("rdp_color_depth").and_then(Value::as_u64).unwrap_or(32)));
     a.push(if flag("rdp_clipboard", true) { "+clipboard".into() } else { "-clipboard".into() });
-    if flag("rdp_drives", false) { a.push("/drive:home,~".into()); }
+    if flag("rdp_drives", false) {
+        if let Some(home) = dirs::home_dir() { a.push(format!("/drive:home,{}", home.display())); }
+    }
     if flag("rdp_printers", false) { a.push("/printer".into()); }
     if !flag("rdp_nla", true) { a.push("-sec-nla".into()); }
     if flag("rdp_admin", false) { a.push("/admin".into()); }
@@ -736,6 +744,7 @@ fn freerdp_args(host: &str, port: u16, user: &str, domain: Option<&str>, pw: boo
     a
 }
 
+/// Splits a command line into arguments. Single or double quotes group words; there are no escapes.
 fn split_command(cmd: &str) -> Result<Vec<String>, String> {
     let (mut out, mut cur, mut quote, mut has) = (vec![], String::new(), None::<char>, false);
     for ch in cmd.chars() {
@@ -752,44 +761,69 @@ fn split_command(cmd: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Replaces `%NAME%`-style variables (case-insensitive) in one pass. Unknown names are left as written,
+/// and substituted values are never scanned again, so a value containing `%HOST%` stays literal.
 fn substitute(arg: &str, vars: &[(&str, String)]) -> String {
-    let mut out = arg.to_string();
-    for (k, v) in vars {
-        let pat = format!("%{k}%");
-        while let Some(i) = out.to_uppercase().find(&pat) { out.replace_range(i..i + pat.len(), v); }
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let hit = after.find('%').and_then(|end| {
+            let name = &after[..end];
+            vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| (v, end))
+        });
+        match hit {
+            Some((v, end)) => { out.push_str(v); rest = &after[end + 1..]; }
+            None => { out.push('%'); rest = after; }
+        }
     }
+    out.push_str(rest);
     out
 }
 
-/// VNC, RDP, web and external tools launch outside the app (spec sections 9.5, 10).
+/// Opens a VNC, web, external-tool or externally handled RDP connection outside the tab area.
+///
+/// When the connection routes through a tunnel profile, a local forward on an ephemeral port is
+/// started first and the client is pointed at it. The forward stops when the client process exits;
+/// clients started through the operating system (Screen Sharing on macOS) cannot be watched, so
+/// their forward stays listed under Tunnels until it is stopped there.
 #[tauri::command]
 pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
-    let t = &target;
-    let (ws, id) = (t.ws.clone().unwrap_or_default(), t.conn_id.clone().unwrap_or_default());
+    let (ws, id) = (target.ws.clone().unwrap_or_default(), target.conn_id.clone().unwrap_or_default());
     let (c, opts, secret) = st.with_vault(&ws, |v| {
         let snap = v.snapshot()?;
         let c = snap.connection(&id).cloned().ok_or(ok_store::StoreError::NotFound)?;
         Ok((c.clone(), snap.resolve_options(&c), v.secret_effective(&snap, &id)?))
     })?;
+    let r0 = ssh::Resolved { title: c.name.clone(), host: c.host.clone(), port: c.effective_port(), user: None, secret: Secret::default(),
+        options: opts.clone(), ws: Some(ws.clone()), color: None };
+    let route = route_for(&st, &r0).await?;
+    let owner = format!("launch:{}", new_id());
+    let result = launch(&st, &c, &opts, &secret, route, &owner).await;
+    if result.is_err() { crate::tunnel::stop_owner(&st, &owner).await; }
+    result
+}
+
+async fn launch(st: &AppState, c: &Connection, opts: &Options, secret: &Secret, route: Option<std::sync::Arc<crate::tunnel::Transport>>, owner: &str) -> CmdResult<Value> {
     let user = secret.username.clone().unwrap_or_default();
     let secs = st.setting_u64("clipboard_clear_seconds", 30);
     let (mut host, mut port) = (c.host.clone(), c.effective_port());
-    let r0 = ssh::Resolved { title: c.name.clone(), host: host.clone(), port, user: None, secret: Secret::default(), options: opts.clone(), ws: Some(ws.clone()), conn_id: Some(id.clone()), color: None };
-    let route = route_for(&st, &r0).await?;
-    let owner = format!("launch:{}", new_id());
     let web = matches!(c.protocol, Protocol::Http | Protocol::Https);
     if let (Some(t), false) = (&route, web) {
         let spec = Forward::Local { bind_addr: "127.0.0.1".into(), bind_port: 0, remote_host: host.clone(), remote_port: port };
         let label = format!("{} ({} {host}:{port})", c.name, c.protocol.as_str().to_uppercase());
-        let (_, p) = crate::tunnel::start_forward(&st, t, &spec, &owner, true, &label, false).await?;
+        let (_, p) = crate::tunnel::start_forward(st, t, &spec, owner, true, &label, false).await?;
         host = "127.0.0.1".into();
         port = p;
     }
+    // Stops this launch's forwards once the client process exits.
     let track = |mut child: std::process::Child| {
-        let (st2, owner) = (st.inner().clone(), owner.clone());
+        let (st2, owner) = (st.clone(), owner.to_string());
         tokio::task::spawn_blocking(move || { let _ = child.wait(); tauri::async_runtime::block_on(crate::tunnel::stop_owner(&st2, &owner)); });
     };
-    let launched = |client: &str, copied: bool| Ok(json!({"client": client, "route": null, "password_copied": copied,
+    let copy_password = |copy: bool| if let (true, Some(pw)) = (copy, &secret.password) { clipboard_with_clear(&st.app, pw.clone(), secs); };
+    let launched = |client: &str, copied: bool| Ok(json!({"client": client, "password_copied": copied,
         "message": format!("Opened with {client}{}", if copied { "; the password was copied to the clipboard" } else { "" })}));
     let fail = |m: String| CmdErr::new("launch", m);
     match c.protocol {
@@ -800,112 +834,123 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
                     .map(|p| if p.starts_with('/') { p.to_string() } else { format!("/{p}") }).unwrap_or_default();
                 format!("{}://{}{port}{path}", c.protocol.as_str(), c.host)
             };
-            let system = opts.get("http_open_in").and_then(Value::as_str) == Some("system") && route.is_none();
+            let parsed: tauri::Url = url.parse().map_err(|_| fail("invalid URL".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("only http and https addresses can be opened".into())); }
             let copy = !user.is_empty() && secret.password.is_some();
-            if copy { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
+            // A tunneled site needs the SOCKS proxy, which only an okRemote window can use.
+            let system = opts.get("http_open_in").and_then(Value::as_str) == Some("system") && route.is_none();
             if system {
                 open_with_system(&st.app, &url).map_err(fail)?;
+                copy_password(copy);
                 return launched("system browser", copy);
             }
             let label = format!("web-{}", ok_crypto::random_token());
-            let mut b = tauri::WebviewWindowBuilder::new(&st.app, &label, tauri::WebviewUrl::External(url.parse().map_err(|_| fail("invalid URL".into()))?))
-                .title(format!("{} — {url}", c.name)).inner_size(1280.0, 860.0);
+            let mut b = tauri::WebviewWindowBuilder::new(&st.app, &label, tauri::WebviewUrl::External(parsed))
+                .title(format!("{} - {url}", c.name)).inner_size(1280.0, 860.0);
             if let Some(t) = &route {
                 let spec = Forward::Dynamic { bind_addr: "127.0.0.1".into(), bind_port: 0 };
-                let (_, p) = crate::tunnel::start_forward(&st, t, &spec, &owner, true, &format!("{} (web proxy)", c.name), false).await?;
+                let (_, p) = crate::tunnel::start_forward(st, t, &spec, owner, true, &format!("{} (web proxy)", c.name), false).await?;
                 b = b.proxy_url(format!("socks5://127.0.0.1:{p}").parse().map_err(|_| fail("invalid proxy".into()))?);
             }
             let w = b.build().map_err(|e| fail(e.to_string()))?;
             let zoom = opts.get("http_zoom").and_then(Value::as_f64).unwrap_or(1.0);
             if zoom != 1.0 { let _ = w.set_zoom(zoom.clamp(0.25, 5.0)); }
-            let (st2, owner2) = (st.inner().clone(), owner.clone());
+            let (st2, owner2) = (st.clone(), owner.to_string());
             w.on_window_event(move |e| {
-                if matches!(e, tauri::WindowEvent::Destroyed) { let (s, o) = (st2.clone(), owner2.clone()); tauri::async_runtime::spawn(async move { crate::tunnel::stop_owner(&s, &o).await; }); }
+                if matches!(e, tauri::WindowEvent::Destroyed) {
+                    let (s, o) = (st2.clone(), owner2.clone());
+                    tauri::async_runtime::spawn(async move { crate::tunnel::stop_owner(&s, &o).await; });
+                }
             });
+            copy_password(copy);
             launched("okRemote window", copy)
         }
-        Protocol::Vnc if cfg!(target_os = "macos") => {
-            let u = if user.is_empty() { String::new() } else { format!("{user}@") };
-            open_with_system(&st.app, &format!("vnc://{u}{host}:{port}")).map_err(|_| fail("Screen Sharing could not be opened".into()))?;
-            let copy = secret.password.is_some();
-            if copy { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
-            launched("Screen Sharing", copy)
-        }
         Protocol::Vnc => {
-            let custom = opts.get("vnc_client_path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            let custom = opts.get("vnc_client_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+            let copy = secret.password.is_some();
+            if custom.is_none() && cfg!(target_os = "macos") {
+                // Screen Sharing is built into macOS and handles vnc:// links.
+                let u = if user.is_empty() { String::new() } else { format!("{user}@") };
+                open_with_system(&st.app, &format!("vnc://{u}{host}:{port}")).map_err(|_| fail("Screen Sharing could not be opened".into()))?;
+                copy_password(copy);
+                return launched("Screen Sharing", copy);
+            }
             let viewer = custom.or_else(find_vnc_viewer).ok_or_else(|| fail("no VNC viewer was found; install TigerVNC or set the viewer path on the connection".into()))?;
             let mut cmd = std::process::Command::new(&viewer);
             cmd.arg(format!("{host}::{port}"));
             if opts.get("vnc_view_only").and_then(Value::as_bool).unwrap_or(false) { cmd.arg("-ViewOnly"); }
             track(cmd.spawn().map_err(|e| fail(format!("could not start the VNC viewer: {e}")))?);
-            let copy = secret.password.is_some();
-            if copy { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
+            copy_password(copy);
             launched("VNC viewer", copy)
         }
         Protocol::Rdp => {
-            let custom = opts.get("rdp_client_path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
-            let custom_name = custom.as_deref().map(|c| std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
-            let custom_is_freerdp = custom_name.as_deref().is_some_and(|n| n.contains("freerdp"));
-            let unix_other = cfg!(all(unix, not(target_os = "macos")));
-            let mac_no_native = cfg!(target_os = "macos") && !std::path::Path::new("/Applications/Windows App.app").exists() && !std::path::Path::new("/Applications/Microsoft Remote Desktop.app").exists();
-            if custom_is_freerdp || (custom.is_none() && (unix_other || mac_no_native)) {
-                let prog = match &custom {
-                    Some(c) => std::path::PathBuf::from(c),
-                    None => find_program(&["xfreerdp3", "sdl-freerdp3", "sdl3-freerdp", "sdl-freerdp", "xfreerdp", "wlfreerdp"])
-                        .ok_or_else(|| fail("FreeRDP was not found; install the freerdp3-x11 or freerdp2-x11 package".into()))?,
-                };
-                let pname = prog.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // RDP normally opens in the built-in client; this path runs only when a client is named.
+            let client = opts.get("rdp_client_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| fail("this connection uses the built-in RDP client".into()))?;
+            let prog = PathBuf::from(client);
+            let pname = prog.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if pname.contains("freerdp") {
                 let v3 = pname.contains('3') || pname.starts_with("sdl-");
-                let args = freerdp_args(&host, port, &user, secret.domain.as_deref(), secret.password.is_some(), v3, &opts, &c.name);
-                let log_dir = if cfg!(target_os = "macos") { dirs::home_dir().unwrap_or_default().join("Library/Logs/OkRemote") } else { dirs::home_dir().unwrap_or_default().join(".local/state/okremote") };
+                let piped = secret.password.is_some() && !user.is_empty();
+                let args = freerdp_args(&host, port, &user, secret.domain.as_deref(), piped, v3, opts, &c.name);
+                let log_dir = st.config_dir.join("logs");
                 std::fs::create_dir_all(&log_dir).ok();
                 let log_path = log_dir.join("freerdp-last.log");
-                let log = std::fs::File::create(&log_path).ok();
                 let mut cmd = std::process::Command::new(&prog);
-                cmd.args(&args).stdin(std::process::Stdio::piped());
-                if let Some(l) = log { if let Ok(l2) = l.try_clone() { cmd.stdout(l).stderr(l2); } }
+                cmd.args(&args).stdin(if piped { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+                if let Ok(l) = std::fs::File::create(&log_path) { if let Ok(l2) = l.try_clone() { cmd.stdout(l).stderr(l2); } }
                 let mut child = cmd.spawn().map_err(|e| fail(format!("could not start FreeRDP: {e}")))?;
-                let piped = secret.password.is_some() && !user.is_empty();
-                if let Some(mut sin) = child.stdin.take() { if let (true, Some(pw)) = (piped, &secret.password) { use std::io::Write; let _ = writeln!(sin, "{pw}"); } }
-                let early = tokio::task::spawn_blocking(move || { std::thread::sleep(std::time::Duration::from_secs(5)); child.try_wait().ok().flatten().map(|s| (s, child)) }).await.ok().flatten();
-                if let Some((status, _)) = early {
-                    if !status.success() {
-                        let tail: Vec<String> = std::fs::read_to_string(&log_path).unwrap_or_default().lines().rev().filter(|l| l.to_lowercase().contains("error") || l.contains("ERRCONNECT")).take(3).map(String::from).collect();
+                if let (Some(mut sin), Some(pw)) = (child.stdin.take(), secret.password.as_ref().filter(|_| piped)) {
+                    use std::io::Write;
+                    let _ = writeln!(sin, "{pw}");
+                }
+                // Most connection errors make FreeRDP exit within a few seconds; report those here.
+                let (child, status) = tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let status = child.try_wait().ok().flatten();
+                    (child, status)
+                }).await.map_err(|e| fail(e.to_string()))?;
+                match status {
+                    Some(s) if !s.success() => {
+                        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                        let tail: Vec<&str> = log.lines().rev().filter(|l| l.to_lowercase().contains("error") || l.contains("ERRCONNECT")).take(3).collect();
                         return Err(fail(format!("FreeRDP exited with an error:\n{}\nLog: {}", tail.join("\n"), log_path.display())));
                     }
+                    Some(_) => crate::tunnel::stop_owner(st, owner).await,
+                    None => track(child),
                 }
                 let clip = secret.password.is_some() && user.is_empty();
-                if clip { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
+                copy_password(clip);
                 return launched("FreeRDP", clip);
             }
+            // Other clients (mstsc, Windows App, Remmina) are handed a temporary .rdp file.
             let mut body = format!("full address:s:{host}:{port}\r\n");
             if !user.is_empty() {
                 let u = match &secret.domain { Some(d) if !user.contains(['\\', '@']) => format!("{d}\\{user}"), _ => user.clone() };
                 body += &format!("username:s:{u}\r\n");
             }
-            body += &format!("screen mode id:i:{}\r\nenablecredsspsupport:i:{}\r\nprompt for credentials:i:0\r\nauthentication level:i:2\r\n",
-                if opts.get("rdp_fullscreen").and_then(Value::as_bool).unwrap_or(false) { 2 } else { 1 },
-                if opts.get("rdp_nla").and_then(Value::as_bool).unwrap_or(true) { 1 } else { 0 });
+            let flag = |k: &str, d: bool| opts.get(k).and_then(Value::as_bool).unwrap_or(d);
+            body += &format!("screen mode id:i:{}\r\nenablecredsspsupport:i:{}\r\nadministrative session:i:{}\r\nprompt for credentials:i:0\r\nauthentication level:i:2\r\n",
+                if flag("rdp_fullscreen", false) { 2 } else { 1 }, u8::from(flag("rdp_nla", true)), u8::from(flag("rdp_admin", false)));
             let file = std::env::temp_dir().join(format!("okremote-{}.rdp", new_id()));
             std::fs::write(&file, body)?;
             #[cfg(unix)]
             { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)); }
-            if let Some(c) = &custom { std::process::Command::new(c).arg(&file).spawn().map_err(|e| fail(format!("could not start {c}: {e}")))?; }
-            else if cfg!(target_os = "windows") { std::process::Command::new("mstsc.exe").arg(&file).spawn().map_err(|e| fail(e.to_string()))?; }
-            else { open_with_system(&st.app, &file.display().to_string()).map_err(|_| fail("no application is installed to open .rdp files; install Windows App from the App Store".into()))?; }
+            let child = std::process::Command::new(&prog).arg(&file).spawn().map_err(|e| fail(format!("could not start {client}: {e}")))?;
+            track(child);
+            // The client reads the file at start-up; it holds no password, but is removed soon after.
             let cleanup = file.clone();
             tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(30)).await; let _ = std::fs::remove_file(cleanup); });
             let copy = secret.password.is_some();
-            if copy { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
+            copy_password(copy);
             launched("RDP client", copy)
         }
         Protocol::External => {
             let cmd = opts.get("ext_command").and_then(Value::as_str).unwrap_or("").trim().to_string();
             if cmd.is_empty() { return Err(fail("this connection has no command line".into())); }
-            let args = split_command(&cmd).map_err(fail)?;
             if cmd.to_uppercase().contains("%PASSWORD%") { return Err(fail("%PASSWORD% is not allowed on a command line; read $OKREMOTE_PASSWORD or stdin instead".into())); }
             let vars = [("NAME", c.name.clone()), ("HOST", host.clone()), ("PORT", port.to_string()), ("USER", user.clone()), ("DOMAIN", secret.domain.clone().unwrap_or_default())];
-            let args: Vec<String> = args.iter().map(|a| substitute(a, &vars)).collect();
+            let args: Vec<String> = split_command(&cmd).map_err(fail)?.iter().map(|a| substitute(a, &vars)).collect();
             let Some((prog, rest)) = args.split_first() else { return Err(fail("this connection has no command line".into())) };
             let mut p = std::process::Command::new(prog);
             p.args(rest).env("OKREMOTE_HOST", &host).env("OKREMOTE_PORT", port.to_string());
@@ -913,9 +958,8 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
             let via = opts.get("ext_password_via").and_then(Value::as_str).unwrap_or("env");
             if via == "env" { if let Some(pw) = &secret.password { p.env("OKREMOTE_PASSWORD", pw); } }
             if let Some(dir) = opts.get("ext_working_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) { p.current_dir(dir); }
-            if via == "stdin" { p.stdin(std::process::Stdio::piped()); } else { p.stdin(std::process::Stdio::null()); }
+            p.stdin(if via == "stdin" { std::process::Stdio::piped() } else { std::process::Stdio::null() });
             let mut child = p.spawn().map_err(|e| fail(format!("could not start {prog}: {e}")))?;
-            let _ = &mut child;
             if via == "stdin" {
                 if let (Some(mut sin), Some(pw)) = (child.stdin.take(), &secret.password) { use std::io::Write; let _ = writeln!(sin, "{pw}"); }
             }
@@ -940,6 +984,17 @@ mod tests {
     fn substitutes_case_insensitively() {
         let v = [("HOST", "h".to_string()), ("PORT", "22".to_string())];
         assert_eq!(substitute("%host%:%Port%", &v), "h:22");
+        assert_eq!(substitute("100% %other% %HOST%", &v), "100% %other% h");
+        // A value that looks like a variable is not expanded again.
+        let loop_var = [("HOST", "%HOST%".to_string())];
+        assert_eq!(substitute("%HOST%", &loop_var), "%HOST%");
+        assert_eq!(substitute("straße %HOST%", &v), "straße h");
+    }
+
+    #[test]
+    fn freerdp_brackets_ipv6() {
+        let a = freerdp_args("::1", 3389, "u", None, false, true, &Options::new(), "n");
+        assert_eq!(a[0], "/v:[::1]:3389");
     }
 
     #[test]
@@ -947,6 +1002,6 @@ mod tests {
         let m = merge_settings(&json!({"terminal": {"fontSize": 20}, "accent": "#3b82f6"}));
         assert_eq!(m["terminal"]["fontSize"], 20);
         assert_eq!(m["terminal"]["scrollback"], 10000);
-        assert_eq!(m["accent"], "#9fcdba");
+        assert_eq!(m["accent"], "#3b82f6");
     }
 }

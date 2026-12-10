@@ -1,4 +1,4 @@
-//! Direct SSH sessions: host-key trust, authentication, shell channel (spec section 8).
+//! Direct SSH sessions: host-key trust, authentication, shell channel.
 use crate::state::*;
 use ok_model::*;
 use russh::client::{self, KeyboardInteractiveAuthResponse};
@@ -37,7 +37,8 @@ impl client::Handler for Handler {
                     }
                 });
             }
-            None => { reply.accept().await; }
+            // The server offered a connection for a port this client never asked to forward.
+            None => { reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await; }
         }
         Ok(())
     }
@@ -100,7 +101,6 @@ pub struct Resolved {
     pub secret: Secret,
     pub options: Options,
     pub ws: Option<String>,
-    pub conn_id: Option<String>,
     pub color: Option<String>,
 }
 
@@ -144,10 +144,12 @@ pub async fn connect_handle(state: &AppState, r: &Resolved, via: Option<&client:
 
     let keepalive = o.get("keepalive_seconds").and_then(Value::as_u64).unwrap_or(30);
 
-    let mut config = client::Config::default();
-    config.keepalive_interval = (keepalive > 0).then(|| std::time::Duration::from_secs(keepalive));
-    config.keepalive_max = 3;
-    config.nodelay = true;
+    let mut config = client::Config {
+        keepalive_interval: (keepalive > 0).then(|| std::time::Duration::from_secs(keepalive)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    };
     if !o.get("allow_sha1_rsa").and_then(Value::as_bool).unwrap_or(false) {
         let mut pref = config.preferred.clone();
         pref.key = std::borrow::Cow::Owned(pref.key.iter().filter(|a| a.as_str() != "ssh-rsa").cloned().collect());
@@ -201,7 +203,7 @@ pub async fn open_session(state: &AppState, r: Resolved, via: Option<Arc<client:
     let log_path = log_file.as_ref().map(|(p, _)| p.display().to_string());
 
     let (tx, mut rx) = mpsc::unbounded_channel::<SessionInput>();
-    state.sessions.lock().unwrap().insert(id.clone(), SessionHandle { tx, title: r.title.clone(), ws: r.ws.clone(), conn_id: r.conn_id.clone() });
+    state.sessions.lock().unwrap().insert(id.clone(), tx);
     let st = state.clone();
     let sid = id.clone();
     tokio::spawn(async move {

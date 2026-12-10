@@ -1,8 +1,12 @@
-//! SQLite vault (spec section 4): schema, key hierarchy, versioned saves, host keys, audit, backup.
+//! The vault file: an SQLite database holding one workspace.
+//!
+//! Records are stored in plain columns; credentials are sealed with the vault key, which is itself
+//! wrapped with a key derived from the passphrase. Saves use optimistic versioning so that two
+//! windows editing the same item detect the conflict instead of overwriting each other.
 use chrono::Utc;
 use ok_crypto::{aad, derive_kek, open, seal, Key, KdfParams, CANARY_PLAINTEXT};
 use ok_model::*;
-use rusqlite::{params, Connection as Db, OptionalExtension};
+use rusqlite::{params, Connection as Db, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -16,7 +20,6 @@ pub enum StoreError {
     #[error("the workspace is open read-only")] ReadOnly,
     #[error("wrong passphrase")] WrongPassphrase,
     #[error("not an okRemote vault file")] NotAVault,
-    #[error("this vault was written by a newer version of okRemote")] TooNew,
     #[error("not found")] NotFound,
     #[error("{0}")] Invalid(String),
     #[error("the item was changed elsewhere")] Conflict(Value),
@@ -63,19 +66,17 @@ CREATE TABLE host_keys (host TEXT NOT NULL, port INTEGER NOT NULL, key_type TEXT
 CREATE TABLE audit_log (id TEXT PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX audit_at ON audit_log(at);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT);
-CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT);
-CREATE TABLE group_members (group_id TEXT, user_id TEXT);
-CREATE TABLE folder_keys (folder_id TEXT, user_id TEXT, wrapped_key TEXT);
-CREATE TABLE grants (id TEXT PRIMARY KEY, folder_id TEXT, subject TEXT, role TEXT);
 ";
 
 fn now() -> String { Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+
+/// The name recorded in the audit log for changes made on this computer.
 pub fn os_actor() -> String {
     std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "local".into())
 }
 
 impl Vault {
+    /// Creates a new vault file. Fails if a file already exists at `path`.
     pub fn create(path: &Path, name: &str, passphrase: &str) -> Result<Vault> {
         if path.exists() { return Err(StoreError::Invalid("a file already exists at that path".into())); }
         if passphrase.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
@@ -101,8 +102,12 @@ impl Vault {
     }
 
     /// Opens a vault file locked, or unlocked when `cached_key` passes the canary check.
+    /// A vault written by a newer schema opens read-only.
     pub fn open(path: &Path, cached_key: Option<Key>) -> Result<Vault> {
-        let db = Db::open(path).map_err(|_| StoreError::NotAVault)?;
+        if !path.is_file() { return Err(StoreError::Invalid(format!("no file at {}", path.display()))); }
+        // Open without SQLITE_OPEN_CREATE so a wrong path never leaves an empty database behind.
+        let db = Db::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(|_| StoreError::NotAVault)?;
         let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0)).map_err(|_| StoreError::NotAVault)?;
         if app != APPLICATION_ID { return Err(StoreError::NotAVault); }
         let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -157,8 +162,10 @@ impl Vault {
         if self.read_only { Err(StoreError::ReadOnly) } else { Ok(()) }
     }
 
+    /// Re-wraps the vault key under a new passphrase. Stored data is not re-encrypted.
     pub fn change_passphrase(&mut self, old: &str, new: &str) -> Result<()> {
         self.writable()?;
+        if new.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
         let (kdf, wrapped): (String, String) = self.db.query_row("SELECT kdf_params, wrapped_key FROM workspace", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let params: KdfParams = serde_json::from_str(&kdf)?;
         let kek = derive_kek(old, &params).map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -466,7 +473,8 @@ impl Vault {
     pub fn backup_rotating(&self, config_dir: &Path, keep: usize) -> Result<Option<PathBuf>> {
         if keep == 0 { return Ok(None); }
         let dir = config_dir.join("backups").join(&self.id);
-        let file = dir.join(format!("{}.okvault", Utc::now().format("%Y%m%d-%H%M%S")));
+        // Milliseconds keep two backups taken in the same second from colliding.
+        let file = dir.join(format!("{}.okvault", Utc::now().format("%Y%m%d-%H%M%S-%3f")));
         self.backup_to(&file)?;
         let mut all: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "okvault")).collect();
@@ -552,6 +560,16 @@ mod tests {
     }
 
     #[test]
+    fn open_does_not_create_missing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("missing.okvault");
+        assert!(Vault::open(&p, None).is_err());
+        assert!(!p.exists());
+        std::fs::write(&p, b"not a database").unwrap();
+        assert!(matches!(Vault::open(&p, None), Err(StoreError::NotAVault)));
+    }
+
+    #[test]
     fn backups_rotate_and_hostkeys() {
         let d = tempfile::tempdir().unwrap();
         let v = fast_vault(d.path());
@@ -560,8 +578,10 @@ mod tests {
         v.hostkey_delete("example.com", 22, "ssh-ed25519").unwrap();
         assert!(v.hostkeys().unwrap().is_empty());
         assert!(v.backup_rotating(d.path(), 0).unwrap().is_none());
-        let dir = v.backup_rotating(d.path(), 1).unwrap().unwrap();
-        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
-        assert!(matches!(Vault::open(&d.path().join("missing"), None), Err(_)));
+        v.backup_rotating(d.path(), 2).unwrap();
+        let dir = v.backup_rotating(d.path(), 2).unwrap().unwrap();
+        v.backup_rotating(d.path(), 2).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+        assert!(Vault::open(&d.path().join("missing"), None).is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! Shared records, option inheritance and the quick-connect parser (spec section 3).
+//! Shared records, option inheritance and the quick-connect parser.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -156,9 +156,7 @@ impl std::fmt::Debug for Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        for f in [&mut self.username, &mut self.password, &mut self.domain, &mut self.private_key, &mut self.key_passphrase] {
-            if let Some(s) = f { s.zeroize(); }
-        }
+        for s in [&mut self.username, &mut self.password, &mut self.domain, &mut self.private_key, &mut self.key_passphrase].into_iter().flatten() { s.zeroize(); }
     }
 }
 
@@ -263,13 +261,19 @@ pub struct QuickTarget {
     pub name: String,
 }
 
-fn pct_decode(s: &str) -> String {
+/// Decodes `%XX` escapes. Invalid or truncated escapes are kept as literal text.
+pub fn pct_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> { (b as char).to_digit(16).map(|d| d as u8) }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 + 0 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;
@@ -389,5 +393,15 @@ mod tests {
         assert!(parse_quick("host:70000").is_err());
         assert!(parse_quick("ssh://host/path").is_err());
         assert_eq!(parse_quick("a%40b@h").unwrap().user.as_deref(), Some("a@b"));
+    }
+
+    #[test]
+    fn pct_decode_edge_cases() {
+        assert_eq!(pct_decode("a%20b"), "a b");
+        assert_eq!(pct_decode("100%"), "100%");
+        assert_eq!(pct_decode("%4"), "%4");
+        assert_eq!(pct_decode("%zz"), "%zz");
+        // A multi-byte character after '%' must not panic.
+        assert_eq!(pct_decode("%é1"), "%é1");
     }
 }
