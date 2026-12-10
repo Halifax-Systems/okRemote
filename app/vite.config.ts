@@ -5,5 +5,6 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   server: { port: 1420, strictPort: true },
-  build: { target: ['es2022', 'chrome105', 'safari15'], minify: 'esbuild', sourcemap: false },
+  // The bundle is loaded from disk by the desktop shell, so one large chunk is fine.
+  build: { target: ['es2022', 'chrome105', 'safari15'], minify: 'esbuild', sourcemap: false, chunkSizeWarningLimit: 2000 },
 });

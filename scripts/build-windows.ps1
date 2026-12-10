@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\..\app"
 npm ci
 npx tauri build
-$out = "..\dist\0.1.0\windows"
+$version = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).version
+$out = "..\dist\$version\windows"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item ..\target\release\bundle\msi\*.msi $out

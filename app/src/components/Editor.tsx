@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useStore, setState } from '../store';
 import { call, isApiError } from '../api';
-import { closeDialog, confirmDialog, copySecretField, loadSnapshot, openConnection, openDialog, rowKey, toast, toastError } from '../actions';
+import { closeDialog, confirmDialog, copySecretField, deleteItems, loadSnapshot, openConnection, openDialog, rowKey, toast, toastError } from '../actions';
 import { Field, Icon } from '../ui';
 import type { Conn, Folder, Opts, Protocol, Snapshot } from '../types';
 
@@ -16,7 +16,7 @@ const FIELDS: OptField[] = [
   { key: 'auth_method', label: 'Authentication', section: 'Credentials', kind: 'select', protos: SSH, def: 'auto', options: [['auto', 'Automatic (key, agent, password)'], ['password', 'Password'], ['key', 'Private key'], ['agent', 'SSH agent'], ['keyboard_interactive', 'Keyboard-interactive']] },
   { key: 'key_file', label: 'Private key file', section: 'Credentials', kind: 'text', protos: SSH, placeholder: '~/.ssh/id_ed25519' },
   { key: 'tunnel_profile', label: 'Tunnel profile', section: 'Tunnel', kind: 'select', hint: 'The connection routes through this jump chain; other protocols get a local forward on an ephemeral port.' },
-  { key: 'rdp_scaling', label: 'Scaling', section: 'Display', kind: 'select', protos: RDP, def: 'dynamic', options: [['dynamic', 'Dynamic resolution'], ['smart', 'Smart size (scale to fit)'], ['fixed', 'Fixed resolution'], ['scroll', 'Fixed, with scroll']] },
+  { key: 'rdp_scaling', label: 'Scaling', section: 'Display', kind: 'select', protos: RDP, def: 'dynamic', hint: 'The RDP display options apply when an external client is set under Advanced; the built-in client follows the pane size.', options: [['dynamic', 'Dynamic resolution'], ['smart', 'Smart size (scale to fit)'], ['fixed', 'Fixed resolution'], ['scroll', 'Fixed, with scroll']] },
   { key: 'rdp_width', label: 'Width', section: 'Display', kind: 'number', protos: RDP },
   { key: 'rdp_height', label: 'Height', section: 'Display', kind: 'number', protos: RDP },
   { key: 'rdp_scale_factor', label: 'Desktop scale (%)', section: 'Display', kind: 'select', protos: RDP, def: '100', options: ['100', '125', '150', '175', '200', '250', '300', '400', '500'].map((v) => [v, v]) },
@@ -26,7 +26,6 @@ const FIELDS: OptField[] = [
   { key: 'rdp_drives', label: 'Drive redirection', section: 'Display', kind: 'bool', protos: RDP },
   { key: 'rdp_printers', label: 'Printer redirection', section: 'Display', kind: 'bool', protos: RDP },
   { key: 'vnc_view_only', label: 'View only', section: 'Display', kind: 'bool', protos: VNC },
-  { key: 'vnc_remote_resize', label: 'Ask the server to resize', section: 'Display', kind: 'bool', protos: VNC },
   { key: 'http_open_in', label: 'Open in', section: 'Display', kind: 'select', protos: WEB, def: 'embedded', hint: 'Tunneled web connections always use an okRemote window.', options: [['embedded', 'okRemote window'], ['system', 'System browser']] },
   { key: 'http_zoom', label: 'Zoom', section: 'Display', kind: 'select', protos: WEB, def: '1', options: [['0.75', '75%'], ['0.9', '90%'], ['1', '100%'], ['1.1', '110%'], ['1.25', '125%'], ['1.5', '150%'], ['2', '200%']] },
   { key: 'http_path', label: 'Path', section: 'Display', kind: 'text', protos: WEB, placeholder: '/admin' },
@@ -41,8 +40,8 @@ const FIELDS: OptField[] = [
   { key: 'keepalive_seconds', label: 'Keepalive (seconds, 0 = off)', section: 'Advanced', kind: 'number', protos: SSH, def: '30' },
   { key: 'allow_sha1_rsa', label: 'Allow ssh-rsa (SHA-1) host keys', section: 'Advanced', kind: 'bool', protos: SSH, warn: 'SHA-1 signatures are weak. Enable only for old servers.' },
   { key: 'rdp_nla', label: 'Network Level Authentication', section: 'Advanced', kind: 'bool', protos: RDP, def: 'true' },
-  { key: 'rdp_admin', label: 'Admin / console session', section: 'Advanced', kind: 'bool', protos: RDP },
-  { key: 'rdp_client_path', label: 'RDP client', section: 'Advanced', kind: 'text', protos: RDP, placeholder: 'Default: mstsc / FreeRDP / Windows App' },
+  { key: 'rdp_admin', label: 'Admin / console session', section: 'Advanced', kind: 'bool', protos: RDP, hint: 'External client only.' },
+  { key: 'rdp_client_path', label: 'External RDP client', section: 'Advanced', kind: 'text', protos: RDP, placeholder: 'Empty: use the built-in client', hint: 'Path to xfreerdp, sdl-freerdp, mstsc.exe or another client that opens .rdp files. The Display options apply only to an external client.' },
   { key: 'vnc_client_path', label: 'VNC viewer', section: 'Advanced', kind: 'text', protos: VNC, placeholder: 'Default: TigerVNC or Screen Sharing' },
   { key: 'ext_command', label: 'Command line', section: 'Advanced', kind: 'text', protos: EXT, placeholder: 'putty.exe -telnet %HOST% %PORT%', hint: 'Variables: %NAME% %HOST% %PORT% %USER% %DOMAIN%. The password is passed through $OKREMOTE_PASSWORD or stdin, never on the command line.' },
   { key: 'ext_password_via', label: 'Pass the password through', section: 'Advanced', kind: 'select', protos: EXT, def: 'env', options: [['env', 'Environment variable'], ['stdin', 'Standard input'], ['none', "Don't pass it"]] },
@@ -152,7 +151,6 @@ function EditorInner() {
   };
 
   const del = async () => {
-    const { deleteItems } = await import('../actions');
     await deleteItems([{ ws: editor.ws, kind: isFolder ? 'folder' : 'conn', id: editor.id }]);
   };
 

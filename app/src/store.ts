@@ -8,7 +8,7 @@ export interface MenuItem { label?: string; hint?: string; disabled?: boolean; d
 
 export interface State {
   ready: boolean;
-  info: { product: string; version: string; platform: string; portable: boolean; config_dir: string; logs_dir: string } | null;
+  info: { product: string; version: string; platform: string; portable: boolean; config_dir: string } | null;
   settings: Settings;
   workspaces: Record<string, { info: WsInfo; snap: Snapshot | null }>;
   wsOrder: string[];
@@ -33,14 +33,15 @@ export interface State {
   searchOpen: Record<string, boolean>;
 }
 
+/** Used until the core's settings arrive; the core holds the real defaults (state.rs). */
 const defaultSettings = {
   theme: 'system', accent: '#9fcdba', density: 'comfortable', ui_scale: 1, startup_mode: 'last', pinned_workspace: null,
   recent_workspaces: [], last_open_workspaces: [], auto_lock_minutes: 15, lock_on_sleep: true, confirm_tab_close: true,
   backup_retention: 10, clipboard_clear_seconds: 30,
   terminal: {
     fontFamily: 'Menlo', fontSize: 13, fontWeight: 'normal', lineHeight: 1.15, scheme: 'OkRemote Dark', cursorStyle: 'block',
-    cursorBlink: true, scrollback: 10000, opacity: 1, bell: 'visual', copyOnSelect: false, rightClickPaste: true,
-    confirmMultilinePaste: true, highlightRules: [],
+    cursorBlink: true, scrollback: 10000, bell: 'visual', copyOnSelect: false, rightClickPaste: true,
+    confirmMultilinePaste: true,
   },
   custom_schemes: [], keybindings: {}, sidebar_width: 290, sidebar_collapsed: false, recents: [], last_tabs: [],
   restore_tabs: 'ask', expanded: [],

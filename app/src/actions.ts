@@ -1,9 +1,11 @@
 import { writeText, readText } from '@tauri-apps/plugin-clipboard-manager';
 import { open as pickOpen, save as pickSave } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { call, Channel, errText, isApiError, listen } from './api';
 import { getState, setState, rootLeaf, type State } from './store';
 import { TermController } from './terminal';
 import { RdpController, isNormalClose } from './rdp';
+import { isMac } from './ui';
 import type { Conn, Folder, PaneNode, PromptMsg, Settings, Snapshot, Tab, Target, WsInfo } from './types';
 
 // ------------------------------------------------------------------ toasts, dialogs
@@ -146,6 +148,17 @@ export async function openVaultFromPath(path: string) {
     if (info.locked) openDialog('unlock', { ws: info.id });
     else closeDialog();
   } catch (e) { toast(`Could not open ${path}: ${errText(e)}`, 'error', 8000); }
+}
+
+/** Writes the workspace's folders, connections and profiles (no credentials) to a JSON file. */
+export async function exportWorkspace(ws: string) {
+  const name = getState().workspaces[ws]?.info.name ?? 'workspace';
+  const path = await pickSavePath(`${name.replace(/[\\/:*?"<>|]/g, '_')}.json`, 'okRemote JSON export', 'json');
+  if (!path) return;
+  try {
+    const n = await call<number>('export_json', { ws, path });
+    toast(`Exported ${n} connections. Credentials are not included.`, 'success', 6000);
+  } catch (e) { toastError(e); }
 }
 
 export async function pickSavePath(defaultPath: string, name: string, ext: string) {
@@ -444,10 +457,10 @@ export async function openConnection(ws: string, id: string, paneId?: string) {
 export async function openQuick(text: string, paneId?: string) {
   try {
     const t = await call<any>('quick_parse', { input: text });
-    if (t.protocol === 'ssh') { openTab({ ws: null, conn_id: null, quick: text }, t.name, 'ssh', null, paneId); return true; }
-    if (t.protocol === 'http' || t.protocol === 'https') { await import('@tauri-apps/plugin-opener').then((m) => m.openUrl(t.url)); return true; }
-    toast(`${t.protocol.toUpperCase()} quick connect needs a saved connection in this version`, 'info');
-    return true;
+    if (t.protocol === 'ssh' || t.protocol === 'rdp') { openTab({ ws: null, conn_id: null, quick: text }, t.name, t.protocol, null, paneId); return true; }
+    if (t.protocol === 'http' || t.protocol === 'https') { await openUrl(t.url); return true; }
+    toast('VNC needs a saved connection; use Save to create one', 'info');
+    return false;
   } catch (e) { toastError(e); return false; }
 }
 
@@ -599,7 +612,7 @@ export function reconnectTab(tabId: string) {
     ctrl?.write('\r\n\x1b[2m[session closed]\x1b[0m\r\n');
   }
   const d = new Date();
-  ctrl?.write(`\r\n\x1b[2m[reconnected at ${d.toLocaleTimeString([], { hour12: false })}]\x1b[0m\r\n`);
+  ctrl?.write(`\r\n\x1b[2m[reconnecting at ${d.toLocaleTimeString([], { hour12: false })}]\x1b[0m\r\n`);
   patchTab(tabId, { sessionId: null });
   void startSession(tabId);
 }
@@ -683,7 +696,7 @@ export const bindingFor = (action: string) => getState().settings.keybindings[ac
 
 export function comboOf(e: KeyboardEvent): string | null {
   if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return null;
-  const mac = navigator.platform.toLowerCase().includes('mac');
+  const mac = isMac;
   const parts: string[] = [];
   if (mac ? e.metaKey : e.ctrlKey) parts.push('Mod');
   else if (mac && e.ctrlKey) parts.push('Ctrl');

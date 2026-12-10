@@ -19,9 +19,8 @@ export interface QuickTarget { protocol: Protocol; host: string; port: number | 
 
 export interface TermSettings {
   fontFamily: string; fontSize: number; fontWeight: string; lineHeight: number; scheme: string;
-  cursorStyle: 'block' | 'underline' | 'bar'; cursorBlink: boolean; scrollback: number; opacity: number;
+  cursorStyle: 'block' | 'underline' | 'bar'; cursorBlink: boolean; scrollback: number;
   bell: 'off' | 'visual' | 'audible'; copyOnSelect: boolean; rightClickPaste: boolean; confirmMultilinePaste: boolean;
-  highlightRules: unknown[];
 }
 export interface Settings {
   theme: 'system' | 'light' | 'dark'; accent: string; density: 'comfortable' | 'compact'; ui_scale: number;

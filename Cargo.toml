@@ -5,7 +5,10 @@ members = ["crates/ok-model", "crates/ok-crypto", "crates/ok-store", "crates/ok-
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.94"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Halifax-Systems/okRemote"
+publish = false
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

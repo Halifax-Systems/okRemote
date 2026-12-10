@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useStore, setState } from '../store';
 import {
   activateTab, closeTab, editItem, findLeaf, getController, getView, moveTab, newConnection, openConnection, openDialog, reconnectTab,
-  restoreTabs, saveFontSize, setActivePane, setRatio, snapOf, splitPane, updateSettings, zoomTab,
+  restoreTabs, saveFontSize, setActivePane, setRatio, snapOf, splitPane, toast, updateSettings, zoomTab,
 } from '../actions';
 import { Dot, Icon, hint, protoColor } from '../ui';
 import type { PaneNode, Tab } from '../types';
@@ -209,8 +209,8 @@ function Welcome({ paneId }: { paneId: string }) {
 }
 
 export function FirstRun() {
-  const btn = (icon: string, title: string, line: string, run?: () => void, primary = false, disabled = false, tip?: string) => (
-    <button className={`bigbtn ${primary ? 'primary' : ''}`} disabled={disabled} title={tip} onClick={run}><Icon name={icon} size={22} /><span><b>{title}</b><small>{line}</small></span></button>
+  const btn = (icon: string, title: string, line: string, run: () => void, primary = false) => (
+    <button className={`bigbtn ${primary ? 'primary' : ''}`} onClick={run}><Icon name={icon} size={22} /><span><b>{title}</b><small>{line}</small></span></button>
   );
   return (
     <div className="firstrun">
@@ -219,8 +219,7 @@ export function FirstRun() {
         <div className="dim2">Your connections live in a workspace. Start with a personal vault file: a single encrypted file you can keep in a synced folder or on a USB drive.</div>
         {btn('vault', 'Create a vault file', 'Set a passphrase; the app opens with an empty tree.', () => openDialog('vaults', { mode: 'create' }), true)}
         {btn('folderOpen', 'Open an existing vault', 'A .okvault file from another machine or a backup.', () => openDialog('vaults', { mode: 'open' }))}
-        {btn('importIcon', 'Import an existing connection file', 'Create a vault, then import your connection file into it.', () => { openDialog('vaults', { mode: 'create' }); import('../actions').then((m) => m.toast('Create a vault first, then use Import to bring in your existing connection file', 'info', 8000)); })}
-        {btn('tunnel', 'Connect to a team database', 'PostgreSQL workspaces arrive in a later release.', undefined, false, true, 'Team databases arrive in a later release')}
+        {btn('importIcon', 'Import an existing connection file', 'Create a vault, then import your connection file into it.', () => { openDialog('vaults', { mode: 'create' }); toast('Create a vault first, then use Import to bring in your existing connection file', 'info', 8000); })}
       </div>
     </div>
   );

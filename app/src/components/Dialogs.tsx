@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useStore } from '../store';
 import { call, errText, isApiError } from '../api';
 import {
-  applyTerminalSettings, bindingFor, startTunnelProfile, refreshTunnels, chooseVaultFile, closeDialog, comboOf, createWorkspace, DEFAULT_KEYS, folderPath, loadSnapshot, openDialog,
+  applyTerminalSettings, bindingFor, startTunnelProfile, refreshTunnels, chooseVaultFile, closeDialog, comboOf, confirmDialog, createWorkspace, DEFAULT_KEYS, folderPath, loadSnapshot, openDialog,
   openVaultFromPath, pickSavePath, respondPrompt, toast, toastError, unlockWorkspace, updateSettings, snapOf,
 } from '../actions';
 import { Field, Icon, Modal, hint } from '../ui';
@@ -33,7 +33,7 @@ export function Dialogs() {
   return null;
 }
 
-function wsList() {
+function useWsList() {
   const s = useStore((x) => x.workspaces);
   const o = useStore((x) => x.wsOrder);
   return o.map((id) => s[id]).filter(Boolean);
@@ -186,7 +186,7 @@ const SOURCES: [string, string, string][] = [
 ];
 
 function ImportDialog({ ws: initialWs }: { ws?: string }) {
-  const list = wsList().filter((w) => w.snap && !w.info.read_only);
+  const list = useWsList().filter((w) => w.snap && !w.info.read_only);
   const [kind, setKind] = useState('openssh');
   const [file, setFile] = useState('');
   const [prev, setPrev] = useState<any>(null);
@@ -201,7 +201,7 @@ function ImportDialog({ ws: initialWs }: { ws?: string }) {
   const needsFile = kind !== 'openssh' && kind !== 'putty';
   const preview = async () => {
     setBusy(true);
-    try { setPrev(await call('import_preview', { kind, path: file || null, password: null })); } catch (e) { toast(errText(e), 'error', 8000); } finally { setBusy(false); }
+    try { setPrev(await call('import_preview', { kind, path: file || null })); } catch (e) { toast(errText(e), 'error', 8000); } finally { setBusy(false); }
   };
   const commit = async () => {
     setBusy(true);
@@ -265,7 +265,6 @@ function TerminalEditor({ value, onChange }: { value: TermSettings; onChange: (v
         <Field label="Cursor"><select value={value.cursorStyle} onChange={(e) => set({ cursorStyle: e.target.value as any })}><option>block</option><option>underline</option><option>bar</option></select></Field>
         <label className="check"><input type="checkbox" checked={value.cursorBlink} onChange={(e) => set({ cursorBlink: e.target.checked })} /> Blinking cursor</label>
         {num('scrollback', 'Scrollback (lines)', 0, 200000, 1000)}
-        {num('opacity', 'Opacity', 0.5, 1, 0.05)}
         <Field label="Bell"><select value={value.bell} onChange={(e) => set({ bell: e.target.value as any })}><option>off</option><option>visual</option><option>audible</option></select></Field>
         <label className="check"><input type="checkbox" checked={value.copyOnSelect} onChange={(e) => set({ copyOnSelect: e.target.checked })} /> Copy on select</label>
         <label className="check"><input type="checkbox" checked={value.rightClickPaste} onChange={(e) => set({ rightClickPaste: e.target.checked })} /> Right-click copies or pastes</label>
@@ -286,7 +285,7 @@ user@host:~$ `}<span style={{ background: scheme.foreground, color: scheme.backg
 
 function SettingsDialog() {
   const s = useStore((x) => x.settings);
-  const workspaces = wsList();
+  const workspaces = useWsList();
   const [page, setPage] = useState('General');
   const [capturing, setCapturing] = useState<string | null>(null);
   const [pw, setPw] = useState<{ ws: string; old: string; next: string } | null>(null);
@@ -379,7 +378,7 @@ function SettingsDialog() {
 // ------------------------------------------------------------------ tunnels & profiles
 
 function TunnelsDialog({ ws: initial }: { ws?: string }) {
-  const list = wsList().filter((w) => w.snap);
+  const list = useWsList().filter((w) => w.snap);
   const [ws, setWs] = useState(initial ?? list[0]?.info.id ?? '');
   const snap = list.find((w) => w.info.id === ws)?.snap;
   const status = useStore((s) => s.tunnels) ?? { forwards: [], transports: [] };
@@ -449,7 +448,7 @@ function TunnelEditor({ ws, profile, onDone }: { ws: string; profile: TunnelProf
   const num = (v: any, f: (n: number) => void) => <input type="number" style={{ width: 80 }} value={v} onChange={(e) => f(Number(e.target.value))} />;
   return (
     <Modal title={profile.version ? `Edit ${profile.name}` : 'New tunnel profile'} width="wide" onClose={onDone}
-      footer={<>{profile.version > 0 && <button className="danger" onClick={async () => { const { confirmDialog } = await import('../actions'); const r = await confirmDialog({ title: 'Delete tunnel profile?', ok: 'Delete', danger: true }); if (!r.ok) return; await call('tunnel_delete', { ws, id: t.id }); await loadSnapshot(ws); onDone(); }}>Delete</button>}<span className="spacer" /><button onClick={onDone}>Cancel</button><button className="primary" onClick={() => void save()}>Save</button></>}>
+      footer={<>{profile.version > 0 && <button className="danger" onClick={async () => { const r = await confirmDialog({ title: 'Delete tunnel profile?', ok: 'Delete', danger: true }); if (!r.ok) return; await call('tunnel_delete', { ws, id: t.id }); await loadSnapshot(ws); onDone(); }}>Delete</button>}<span className="spacer" /><button onClick={onDone}>Cancel</button><button className="primary" onClick={() => void save()}>Save</button></>}>
       <Field label="Name"><input type="text" autoFocus value={t.name} onChange={(e) => setT({ ...t, name: e.target.value })} /></Field>
       <Field label="Jump chain">
         {t.chain.map((id, i) => {
@@ -491,7 +490,7 @@ function TunnelEditor({ ws, profile, onDone }: { ws: string; profile: TunnelProf
 }
 
 function ProfilesDialog({ ws: initial }: { ws?: string }) {
-  const list = wsList().filter((w) => w.snap);
+  const list = useWsList().filter((w) => w.snap);
   const global = useStore((s) => s.settings.terminal);
   const [ws, setWs] = useState(initial ?? list[0]?.info.id ?? '');
   const snap = list.find((w) => w.info.id === ws)?.snap;
@@ -522,7 +521,7 @@ function ProfilesDialog({ ws: initial }: { ws?: string }) {
             <Field label="Profile name"><input type="text" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></Field>
             <TerminalEditor value={{ ...global, ...(draft.spec as any) }} onChange={(t) => setDraft({ ...draft, spec: t as any })} />
             <div className="inline">
-              {draft.version > 0 && <button className="danger" onClick={async () => { const { confirmDialog } = await import('../actions'); const r = await confirmDialog({ title: 'Delete profile?', body: `${draft.name} will be removed; connections using it fall back to the app default.`, ok: 'Delete', danger: true }); if (!r.ok) return; await call('profile_delete', { ws, id: draft.id }); await loadSnapshot(ws); setSel(null); setDraft(null); }}>Delete</button>}
+              {draft.version > 0 && <button className="danger" onClick={async () => { const r = await confirmDialog({ title: 'Delete profile?', body: `${draft.name} will be removed; connections using it fall back to the app default.`, ok: 'Delete', danger: true }); if (!r.ok) return; await call('profile_delete', { ws, id: draft.id }); await loadSnapshot(ws); setSel(null); setDraft(null); }}>Delete</button>}
               <span className="spacer" /><button className="primary" onClick={() => void save()}>Save profile</button>
             </div>
           </div>
@@ -535,7 +534,7 @@ function ProfilesDialog({ ws: initial }: { ws?: string }) {
 // ------------------------------------------------------------------ host keys, audit, about
 
 function HostKeysDialog() {
-  const list = wsList().filter((w) => w.snap);
+  const list = useWsList().filter((w) => w.snap);
   const [store, setStore] = useState<string>(list[0]?.info.id ?? 'device');
   const [keys, setKeys] = useState<HostKey[]>([]);
   const [q, setQ] = useState('');
@@ -565,7 +564,7 @@ function HostKeysDialog() {
 }
 
 function AuditDialog({ ws: initial }: { ws?: string }) {
-  const list = wsList().filter((w) => w.snap);
+  const list = useWsList().filter((w) => w.snap);
   const [ws, setWs] = useState(initial ?? list[0]?.info.id ?? '');
   const [rows, setRows] = useState<AuditEntry[]>([]);
   const [action, setAction] = useState('');
@@ -597,7 +596,7 @@ function AboutDialog() {
   return (
     <Modal title="About okRemote" onClose={closeDialog} footer={<button onClick={closeDialog}>Close</button>}>
       <b>okRemote {info?.version} ({info?.platform})</b>
-      <div>Codename build. Connection manager for SSH, RDP, VNC and web sessions.</div>
+      <div>Connection manager for SSH, RDP, VNC and web sessions.</div>
       <div className="codebox selectable">{info?.config_dir}</div>
       {info?.portable && <span className="badge">Portable mode</span>}
     </Modal>

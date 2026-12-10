@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, getState, setState } from '../store';
 import {
   closeWorkspace, copyItems, copySecretField, deleteItems, duplicateItem, editItem, folderPath, inheritedColor, moveItems,
-  newConnection, newFolder, openConnection, openDialog, persistExpanded, rowKey, togglePin, toast,
+  exportWorkspace, newConnection, newFolder, openConnection, openDialog, persistExpanded, refreshWorkspaces, rowKey, togglePin, toast,
 } from '../actions';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { Icon, protoColor, hint } from '../ui';
 import type { Conn, Folder, Protocol } from '../types';
 import { call } from '../api';
@@ -225,7 +226,7 @@ function Tree() {
     if (r.t === 'ws') {
       const locked = workspaces[r.ws]?.info.locked;
       items = [
-        locked ? { label: 'Unlock…', run: () => openDialog('unlock', { ws: r.ws }) } : { label: 'Lock', run: () => void call('ws_lock', { id: r.ws }).then(() => import('../actions').then((m) => m.refreshWorkspaces())) },
+        locked ? { label: 'Unlock…', run: () => openDialog('unlock', { ws: r.ws }) } : { label: 'Lock', run: () => void call('ws_lock', { id: r.ws }).then(refreshWorkspaces) },
         { label: 'New connection', disabled: locked, run: () => newConnection({ ws: r.ws, folder: null }) },
         { label: 'New folder', disabled: locked, run: () => { setState({ focus: null }); void newFolder(); } },
         { sep: true },
@@ -233,6 +234,7 @@ function Tree() {
         { label: 'Terminal profiles…', disabled: locked, run: () => openDialog('profiles', { ws: r.ws }) },
         { label: 'Import into this workspace…', disabled: locked, run: () => openDialog('import', { ws: r.ws }) },
         { label: 'Audit log…', disabled: locked, run: () => openDialog('audit', { ws: r.ws }) },
+        { label: 'Export to JSON…', disabled: locked, run: () => void exportWorkspace(r.ws) },
         { sep: true },
         { label: 'Close workspace', run: () => void closeWorkspace(r.ws) },
       ];
@@ -255,7 +257,7 @@ function Tree() {
           { sep: true }, ...common, { sep: true },
           { label: 'Copy user name', run: () => void copySecretField(r.ws, 'connection', r.c.id, 'username') },
           { label: 'Copy password', run: () => void copySecretField(r.ws, 'connection', r.c.id, 'password') },
-          { label: 'Copy host', run: () => { void navigator.clipboard.writeText(r.c.host); } },
+          { label: 'Copy host', run: () => { void writeText(r.c.host); } },
         ];
         // Delete must stay last
         const del = common[common.length - 1];

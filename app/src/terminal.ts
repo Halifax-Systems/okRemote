@@ -21,6 +21,7 @@ export interface TermHooks {
   zoom(delta: number | 'reset'): void;
 }
 
+/** Keys that, with the platform modifier, may be app shortcuts rather than terminal input. */
 const APP_KEYS = new Set(['k', 'l', 'w', 'n', 'b', 'd', 'Tab']);
 
 export class TermController {
@@ -163,7 +164,8 @@ export class TermController {
     if (mod && !e.shiftKey && (e.key === '=' || e.key === '+')) { this.hooks.zoom(1); return false; }
     if (mod && !e.shiftKey && e.key === '-') { this.hooks.zoom(-1); return false; }
     if (mod && !e.shiftKey && e.key === '0') { this.hooks.zoom('reset'); return false; }
-    if (mod && (APP_KEYS.has(e.key) || APP_KEYS.has(e.key.toLowerCase()))) { return !this.hooks.appKey(e) ? true : false; }
+    // App shortcuts (palette, close tab, split…) win over the terminal when they match a binding.
+    if (mod && (APP_KEYS.has(e.key) || APP_KEYS.has(e.key.toLowerCase()))) return !this.hooks.appKey(e);
     return true;
   }
 }
