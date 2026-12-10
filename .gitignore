@@ -1,0 +1,19 @@
+# Build output
+/target/
+/dist/
+app/dist/
+app/src-tauri/gen/
+
+# Dependencies
+node_modules/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local data
+*.okvault
+*.log
