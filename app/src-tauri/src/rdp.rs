@@ -38,6 +38,8 @@ pub struct RdpParams {
     pub host: String,
     pub port: u16,
     pub ws: Option<String>,
+    /// Connection name, shown in prompts.
+    pub title: String,
     pub user: String,
     pub password: String,
     pub domain: Option<String>,
@@ -60,6 +62,7 @@ fn msg(tag: u8, parts: &[&[u8]]) -> InvokeResponseBody {
 }
 
 fn friendly(e: &str) -> String {
+    if e.starts_with("cancelled:") { return e.to_string(); }
     let l = e.to_lowercase();
     if l.contains("logon") || l.contains("credssp") || l.contains("access denied") || l.contains("0xc000006d") {
         "sign-in was rejected; check the user name, password and domain".into()
@@ -86,7 +89,9 @@ pub fn spawn(state: AppState, p: RdpParams, out: Channel<InvokeResponseBody>, rx
     (first_rx, th)
 }
 
-fn pin(state: &AppState, p: &RdpParams, key: &[u8]) -> Result<(), String> {
+/// Checks the server's TLS public key against the trusted one. An unknown key is shown to the user before
+/// any credentials are sent (CredSSP runs after this), the same way SSH host keys are.
+async fn pin(state: &AppState, p: &RdpParams, key: &[u8]) -> Result<(), String> {
     let fp: String = Sha256::digest(key).iter().map(|b| format!("{b:02x}")).collect();
     let host = p.host.to_lowercase();
     let known: Vec<ok_model::HostKey> = match &p.ws {
@@ -95,16 +100,28 @@ fn pin(state: &AppState, p: &RdpParams, key: &[u8]) -> Result<(), String> {
     };
     if let Some(k) = known.iter().find(|k| k.host == host && k.port == p.port && k.key_type == "rdp-tls") {
         if k.fingerprint != fp {
+            let _ = state.ask("hostkey_changed", serde_json::json!({
+                "host": p.host, "port": p.port, "key_type": "rdp-tls", "old": k.fingerprint, "new": fp, "label": p.title,
+            })).await;
             return Err(format!("the server's identity changed (expected {}, got {fp}); connection blocked in case someone is intercepting it", k.fingerprint));
         }
         return Ok(());
     }
+    let others: Vec<&str> = known.iter().filter(|k| k.host == host && k.port == p.port).map(|k| k.key_type.as_str()).collect();
+    let answer = state.ask("hostkey_unknown", serde_json::json!({
+        "host": p.host, "port": p.port, "key_type": "rdp-tls (SHA-256 of the server's public key)", "fingerprint": fp,
+        "other_keys": others, "label": p.title, "shared": p.ws.is_some(),
+    })).await;
+    match answer.as_ref().and_then(serde_json::Value::as_str) {
+        Some("trust") => {}
+        Some("once") => return Ok(()),
+        _ => return Err("cancelled: the server's identity was not trusted".into()),
+    }
     match &p.ws {
         Some(ws) => { state.with_vault(ws, |v| v.hostkey_trust(&host, p.port, "rdp-tls", &fp)).map_err(|e| e.message)?; }
         None => {
-            let mut all = known;
-            all.push(ok_model::HostKey { host, port: p.port, key_type: "rdp-tls".into(), fingerprint: fp, first_seen: chrono::Utc::now().to_rfc3339(), trusted_by: ok_store::os_actor() });
-            state.save_device_hostkeys(&all).map_err(|e| e.message)?;
+            let entry = ok_model::HostKey { host, port: p.port, key_type: "rdp-tls".into(), fingerprint: fp, first_seen: chrono::Utc::now().to_rfc3339(), trusted_by: ok_store::os_actor() };
+            state.trust_device_hostkey(entry).map_err(|e| e.message)?;
         }
     }
     Ok(())
@@ -175,7 +192,7 @@ async fn run(state: &AppState, p: RdpParams, out: &Channel<InvokeResponseBody>, 
     let (initial, leftover) = framed.into_inner();
     let (tls, cert) = ironrdp_tls::upgrade(initial, &p.host).await.map_err(|e| format!("TLS: {e}"))?;
     let key = ironrdp_tls::extract_tls_server_public_key(&cert).ok_or("unable to read the server's TLS key")?.to_vec();
-    pin(state, &p, &key)?;
+    pin(state, &p, &key).await?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
     let outcome = ironrdp_tokio::connect_finalize(upgraded, connector, &mut framed, &mut NoNetwork, ServerName::new(p.host.clone()), key, None)
@@ -183,6 +200,7 @@ async fn run(state: &AppState, p: RdpParams, out: &Channel<InvokeResponseBody>, 
 
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let size = outcome.desktop_size;
+    if size.width == 0 || size.height == 0 { return Err("the server sent an empty desktop size".into()); }
     let mut image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
     let factory = outcome.activation_factory;
     let mut stage = ActiveStageBuilder {
@@ -256,6 +274,7 @@ async fn run(state: &AppState, p: RdpParams, out: &Channel<InvokeResponseBody>, 
                         let w = single_sequence_step_read(&mut reader, &mut act, &mut buf).await.map_err(|e| e.to_string())?;
                         if w.size().is_some() { writer.write_all(buf.filled()).await.map_err(|e| e.to_string())?; }
                         if let ConnectionActivationState::Finalized { desktop_size, share_id, enable_server_pointer, pointer_software_rendering, .. } = act.connection_activation_state() {
+                            if desktop_size.width == 0 || desktop_size.height == 0 { return Err("the server sent an empty desktop size".into()); }
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             stage.set_fastpath_processor(fast_path::ProcessorBuilder {
                                 io_channel_id: act.io_channel_id(), user_channel_id: act.user_channel_id(), share_id, enable_server_pointer,
@@ -275,8 +294,9 @@ async fn run(state: &AppState, p: RdpParams, out: &Channel<InvokeResponseBody>, 
         }
         if let Some((l, t, r, b)) = dirty {
             let (w, h) = (image.width(), image.height());
-            let (r, b) = (r.min(w - 1), b.min(h - 1));
-            if l <= r && t <= b {
+            // Never index past the image, whatever rectangle the server reports.
+            let (r, b) = (r.min(w.saturating_sub(1)), b.min(h.saturating_sub(1)));
+            if w > 0 && h > 0 && l <= r && t <= b {
                 let (rw, rh) = ((r - l + 1) as usize, (b - t + 1) as usize);
                 let data = image.data();
                 let mut px = Vec::with_capacity(rw * rh * 4);

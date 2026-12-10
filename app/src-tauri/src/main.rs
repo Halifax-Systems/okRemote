@@ -54,6 +54,8 @@ fn main() {
                 rdp: Mutex::new(HashMap::new()),
                 tunnels: Default::default(),
                 app: app.handle().clone(),
+                open_prompts: Default::default(),
+                device_hostkeys_lock: Mutex::new(()),
             })));
             tunnel::start_monitor(app.state::<AppState>().inner().clone());
             Ok(())

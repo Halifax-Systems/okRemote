@@ -412,8 +412,13 @@ export function cycleTab(delta: number) {
   activateTab(leaf.id, leaf.tabs[(i + delta + leaf.tabs.length) % leaf.tabs.length]);
 }
 
+/** Removes a password typed into a quick-connect address (user:secret@host), so it is never written to settings. */
+export function withoutPassword(quick: string | null): string | null {
+  return quick ? quick.replace(/^((?:[a-z0-9+.-]+:\/\/)?[^@/:]*):[^@/]*@/i, '$1@') : quick;
+}
+
 export function saveLastTabs() {
-  const tabs = Object.values(getState().tabs).map((t) => ({ ws: t.target.ws, id: t.target.conn_id, quick: t.target.quick }));
+  const tabs = Object.values(getState().tabs).map((t) => ({ ws: t.target.ws, id: t.target.conn_id, quick: withoutPassword(t.target.quick) }));
   updateSettings({ last_tabs: tabs });
 }
 
@@ -778,6 +783,8 @@ export async function boot() {
     applyTheme();
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
     await listen<PromptMsg>('prompt', (e) => setState((s) => ({ prompts: [...s.prompts, e.payload] })));
+    // The core gave up waiting (timeout or the connection was cancelled): close that dialog.
+    await listen<{ id: string }>('prompt-closed', (e) => setState((s) => ({ prompts: s.prompts.filter((p) => p.id !== e.payload.id) })));
     await listen<any>('session-state', (e) => onSessionState(e.payload));
     await listen<string[]>('open-workspaces', (e) => { void call('startup_requests'); e.payload.forEach((p) => void openVaultFromPath(p)); });
     await listen<any>('tunnels-changed', () => void refreshTunnels());

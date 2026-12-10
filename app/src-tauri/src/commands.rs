@@ -21,6 +21,13 @@ fn remember_key(ws: &str, key_b64: &str) -> CmdResult<()> {
     keychain(ws)?.set_password(key_b64).map_err(|e| CmdErr::new("keychain", e.to_string()))
 }
 
+/// Saves the key to the OS keychain; a keychain failure is shown as a toast instead of failing the open or create,
+/// which has already happened by then.
+fn remember_key_or_warn(st: &AppState, v: &Vault) {
+    let r = v.export_key().map_err(CmdErr::from).and_then(|k| remember_key(&v.id, &k));
+    if let Err(e) = r { toast_err(st, &format!("The workspace could not be remembered on this device: {}", e.message)); }
+}
+
 fn push_recent(st: &AppState, path: &str) {
     let mut s = st.settings.lock().unwrap();
     if let Some(a) = s.get_mut("recent_workspaces").and_then(Value::as_array_mut) {
@@ -47,7 +54,9 @@ pub async fn settings_get(st: S<'_>) -> CmdResult<Value> { Ok(st.settings_get())
 #[tauri::command]
 pub async fn settings_save(st: S<'_>, settings: Value) -> CmdResult<()> {
     if !settings.is_object() { return Err(CmdErr::new("invalid", "settings must be an object")); }
-    let merged = merge_settings(&settings);
+    let mut merged = merge_settings(&settings);
+    // Program approvals are owned by the core; the interface's copy may be older, so keep ours.
+    merged["approved_programs"] = st.settings.lock().unwrap().get("approved_programs").cloned().unwrap_or(json!([]));
     write_atomic(&st.config_dir.join("settings.json"), serde_json::to_string_pretty(&merged)?.as_bytes())?;
     *st.settings.lock().unwrap() = merged;
     Ok(())
@@ -72,9 +81,12 @@ pub async fn prompt_respond(st: S<'_>, id: String, value: Value) -> CmdResult<()
 
 // ------------------------------------------------------------------ workspaces
 
+/// The open vaults, copied out so the map lock is not held while each vault is locked (an unlock can take a second).
+fn open_vaults(st: &AppState) -> Vec<std::sync::Arc<std::sync::Mutex<Vault>>> { st.vaults.lock().unwrap().values().cloned().collect() }
+
 #[tauri::command]
 pub async fn ws_list(st: S<'_>) -> CmdResult<Vec<ok_store::WorkspaceInfo>> {
-    let mut v: Vec<_> = st.vaults.lock().unwrap().values().map(|v| v.lock().unwrap().info()).collect();
+    let mut v: Vec<_> = open_vaults(&st).iter().map(|v| v.lock().unwrap().info()).collect();
     v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(v)
 }
@@ -91,27 +103,31 @@ pub async fn ws_create(st: S<'_>, path: String, name: String, passphrase: String
     let (p, n) = (PathBuf::from(&path), name.clone());
     let v = tokio::task::spawn_blocking(move || Vault::create(&p, &n, &passphrase)).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
     v.folder_save(Folder { id: new_id(), parent_id: None, name: "Example".into(), color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 0, version: 0 })?;
-    if remember { remember_key(&v.id, &v.export_key()?)?; }
+    if remember { remember_key_or_warn(&st, &v); }
     Ok(register(&st, v))
 }
 
 #[tauri::command]
 pub async fn ws_open(st: S<'_>, path: String, passphrase: Option<String>, remember: Option<bool>) -> CmdResult<ok_store::WorkspaceInfo> {
-    if let Some(existing) = st.vaults.lock().unwrap().values().map(|v| v.lock().unwrap().info()).find(|i| i.path == path) { return Ok(existing); }
+    if let Some(existing) = open_vaults(&st).iter().map(|v| v.lock().unwrap().info()).find(|i| i.path == path) { return Ok(existing); }
     let p = PathBuf::from(&path);
-    let mut v = Vault::open(&p, None)?;
-    let id = v.id.clone();
-    if let Some(pass) = passphrase.filter(|s| !s.is_empty()) {
-        let v2 = tokio::task::spawn_blocking(move || v.unlock(&pass).map(|_| v)).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
-        v = v2;
-        if remember.unwrap_or(false) { remember_key(&id, &v.export_key()?)?; }
-    } else if let Ok(b64) = keychain(&id).and_then(|e| e.get_password().map_err(|e| CmdErr::new("keychain", e.to_string()))) {
-        match ok_crypto::Key::from_base64(&b64).ok().map(|k| v.unlock_with_key(k)) {
-            Some(Ok(())) => {}
-            _ => { let _ = keychain(&id).map(|e| e.delete_credential()); }
+    let (dir, keep) = (st.config_dir.clone(), st.setting_u64("backup_retention", 10) as usize);
+    // Opening, the KDF and the backup are all blocking work; keep them off the async runtime.
+    let v = tokio::task::spawn_blocking(move || -> CmdResult<Vault> {
+        let mut v = Vault::open(&p, None)?;
+        let id = v.id.clone();
+        if let Some(pass) = passphrase.filter(|s| !s.is_empty()) {
+            v.unlock(&pass)?;
+        } else if let Ok(b64) = keychain(&id).and_then(|e| e.get_password().map_err(|e| CmdErr::new("keychain", e.to_string()))) {
+            match ok_crypto::Key::from_base64(&b64).ok().map(|k| v.unlock_with_key(k)) {
+                Some(Ok(())) => {}
+                _ => { let _ = keychain(&id).map(|e| e.delete_credential()); }
+            }
         }
-    }
-    if !v.is_locked() { let _ = v.backup_rotating(&st.config_dir, st.setting_u64("backup_retention", 10) as usize); }
+        if !v.is_locked() { let _ = v.backup_rotating(&dir, keep); }
+        Ok(v)
+    }).await.map_err(|e| CmdErr::new("error", e.to_string()))??;
+    if remember.unwrap_or(false) && !v.is_locked() { remember_key_or_warn(&st, &v); }
     Ok(register(&st, v))
 }
 
@@ -120,26 +136,41 @@ pub async fn ws_unlock(st: S<'_>, id: String, passphrase: String, remember: bool
     let vault = st.vault(&id)?;
     let retention = st.setting_u64("backup_retention", 10) as usize;
     let dir = st.config_dir.clone();
+    let st2 = st.inner().clone();
     tokio::task::spawn_blocking(move || -> CmdResult<ok_store::WorkspaceInfo> {
+        // Run the slow KDF without holding the vault lock, so other commands on this workspace are not blocked.
+        let material = vault.lock().unwrap().unlock_material()?;
+        let key = material.derive(&passphrase)?;
         let mut v = vault.lock().unwrap();
-        v.unlock(&passphrase)?;
-        if remember { remember_key(&v.id, &v.export_key()?)?; }
+        v.unlock_with_key(key)?;
+        if remember { remember_key_or_warn(&st2, &v); }
         let _ = v.backup_rotating(&dir, retention);
         Ok(v.info())
     }).await.map_err(|e| CmdErr::new("error", e.to_string()))?
 }
 
 #[tauri::command]
-pub async fn ws_lock(st: S<'_>, id: String) -> CmdResult<ok_store::WorkspaceInfo> { st.with_vault(&id, |v| { v.lock(); Ok(v.info()) }) }
+pub async fn ws_lock(st: S<'_>, id: String) -> CmdResult<ok_store::WorkspaceInfo> {
+    let info = st.with_vault(&id, |v| { v.lock(); Ok(v.info()) })?;
+    crate::tunnel::forget_workspace(&st, &id);
+    Ok(info)
+}
 
 #[tauri::command]
 pub async fn ws_lock_all(st: S<'_>) -> CmdResult<()> {
-    for v in st.vaults.lock().unwrap().values() { v.lock().unwrap().lock(); }
+    for v in open_vaults(&st) {
+        let id = { let mut g = v.lock().unwrap(); g.lock(); g.id.clone() };
+        crate::tunnel::forget_workspace(&st, &id);
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn ws_close(st: S<'_>, id: String) -> CmdResult<()> { st.vaults.lock().unwrap().remove(&id); Ok(()) }
+pub async fn ws_close(st: S<'_>, id: String) -> CmdResult<()> {
+    st.vaults.lock().unwrap().remove(&id);
+    crate::tunnel::forget_workspace(&st, &id);
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn ws_snapshot(st: S<'_>, id: String) -> CmdResult<Snapshot> { st.with_vault(&id, |v| v.snapshot()) }
@@ -155,9 +186,7 @@ pub async fn ws_change_passphrase(st: S<'_>, id: String, old: String, new: Strin
     tokio::task::spawn_blocking(move || -> CmdResult<()> {
         let mut v = vault.lock().unwrap();
         v.change_passphrase(&old, &new)?;
-        if keychain(&v.id).and_then(|e| e.get_password().map_err(|e| CmdErr::new("keychain", e.to_string()))).is_ok() {
-            remember_key(&v.id, &v.export_key()?)?;
-        }
+        // The vault key itself is unchanged, so a remembered key stays valid; nothing to update in the keychain.
         Ok(())
     }).await.map_err(|e| CmdErr::new("error", e.to_string()))?
 }
@@ -223,21 +252,21 @@ fn target_parent(target: Option<String>, same: Option<String>) -> Option<String>
 
 #[tauri::command]
 pub async fn conn_duplicate(st: S<'_>, ws: String, id: String, target: Option<String>) -> CmdResult<Connection> {
-    st.with_vault(&ws, |v| {
+    st.with_vault(&ws, |v| v.atomic(|v| {
         let c = v.conn_get(&id)?.ok_or(ok_store::StoreError::NotFound)?;
         let parent = target_parent(target.clone(), c.folder_id.clone());
         dup_conn(v, &c, parent, target.is_none())
-    })
+    }))
 }
 
 #[tauri::command]
 pub async fn folder_duplicate(st: S<'_>, ws: String, id: String, target: Option<String>) -> CmdResult<Folder> {
-    st.with_vault(&ws, |v| {
+    st.with_vault(&ws, |v| v.atomic(|v| {
         let snap = v.snapshot()?;
         let f = snap.folder(&id).cloned().ok_or(ok_store::StoreError::NotFound)?;
         let parent = target_parent(target.clone(), f.parent_id.clone());
         dup_folder(v, &snap, &f, parent, target.is_none())
-    })
+    }))
 }
 
 #[derive(Deserialize, Clone)]
@@ -245,7 +274,7 @@ pub struct ItemRef { pub kind: String, pub id: String }
 
 #[tauri::command]
 pub async fn items_move(st: S<'_>, ws: String, items: Vec<ItemRef>, parent: Option<String>, before: Option<ItemRef>) -> CmdResult<()> {
-    st.with_vault(&ws, |v| {
+    st.with_vault(&ws, |v| v.atomic(|v| {
         let snap = v.snapshot()?;
         let moving = |kind: &str, id: &str| items.iter().any(|i| i.kind == kind && i.id == id);
         for i in items.iter().filter(|i| i.kind == "folder") {
@@ -287,12 +316,12 @@ pub async fn items_move(st: S<'_>, ws: String, items: Vec<ItemRef>, parent: Opti
             }
         }
         Ok(())
-    })
+    }))
 }
 
 #[tauri::command]
 pub async fn conns_set_option(st: S<'_>, ws: String, ids: Vec<String>, key: String, value: Value) -> CmdResult<usize> {
-    st.with_vault(&ws, |v| {
+    st.with_vault(&ws, |v| v.atomic(|v| {
         let mut n = 0;
         for id in ids {
             if let Some(mut c) = v.conn_get(&id)? {
@@ -302,7 +331,7 @@ pub async fn conns_set_option(st: S<'_>, ws: String, ids: Vec<String>, key: Stri
             }
         }
         Ok(n)
-    })
+    }))
 }
 
 // ------------------------------------------------------------------ secrets
@@ -320,7 +349,11 @@ pub async fn secret_get(st: S<'_>, ws: String, owner: String, id: String) -> Cmd
 
 #[tauri::command]
 pub async fn secret_set(st: S<'_>, ws: String, owner: String, id: String, secret: Option<Value>) -> CmdResult<()> {
-    let s = secret.and_then(|v| serde_json::from_value::<Secret>(v).ok());
+    // A payload that is not a valid secret is an error; it must never be read as "clear the secret".
+    let s = match secret {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<Secret>(v).map_err(|e| CmdErr::new("invalid", format!("invalid credentials: {e}")))?),
+    };
     st.with_vault(&ws, |v| v.secret_set(&owner, &id, s))
 }
 
@@ -391,9 +424,8 @@ pub async fn hostkey_delete(st: S<'_>, ws: Option<String>, host: String, port: u
     match ws {
         Some(w) => st.with_vault(&w, |v| v.hostkey_delete(&host, port, &key_type)),
         None => {
-            let mut all = st.device_hostkeys();
-            all.retain(|k| !(k.host == host.to_lowercase() && k.port == port && k.key_type == key_type));
-            st.save_device_hostkeys(&all)
+            let host = host.to_lowercase();
+            st.update_device_hostkeys(|all| all.retain(|k| !(k.host == host && k.port == port && k.key_type == key_type)))
         }
     }
 }
@@ -451,8 +483,9 @@ pub async fn import_preview(st: S<'_>, kind: String, path: Option<String>, _pass
 #[tauri::command]
 pub async fn import_commit(st: S<'_>, ws: String, token: String, parent: Option<String>, wrap: Option<String>) -> CmdResult<Value> {
     let pending = st.imports.lock().unwrap().remove(&token).ok_or_else(|| CmdErr::new("import", "the import preview expired; run it again"))?;
-    let p = pending.parsed;
-    st.with_vault(&ws, |v| {
+    let p = &pending.parsed;
+    // One transaction: a failure part-way leaves the workspace unchanged, and the preview stays available to retry.
+    let r = st.with_vault(&ws, |v| v.atomic(|v| {
         let mut top = parent.filter(|s| !s.is_empty());
         if let Some(w) = wrap.filter(|s| !s.trim().is_empty()) {
             let f = v.folder_save(Folder { id: new_id(), parent_id: top.clone(), name: w, color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 9999, version: 0 })?;
@@ -477,7 +510,9 @@ pub async fn import_commit(st: S<'_>, ws: String, token: String, parent: Option<
         for t in &p.tunnels { let mut t = t.clone(); t.version = 0; v.tunnel_save(t)?; }
         v.audit("import", &v.id.clone(), json!({"source": pending.source, "folders": p.folders.len(), "connections": p.connections.len()}))?;
         Ok(json!({"folders": p.folders.len(), "connections": p.connections.len(), "tunnels": p.tunnels.len()}))
-    })
+    }));
+    if r.is_err() { st.imports.lock().unwrap().insert(token, pending); }
+    r
 }
 
 #[tauri::command]
@@ -550,7 +585,11 @@ pub async fn session_open(st: S<'_>, target: Target, cols: u32, rows: u32, binar
     }
     let color = r.color.clone();
     let (via, lease, route) = match route_for(&st, &r).await? {
-        Some(t) => (t.last().await, Some(crate::tunnel::lease(&st, &t)), Some(t.label.clone())),
+        Some(t) => {
+            // Fail closed: never fall back to a direct connection when the jump chain is down.
+            let via = t.last().await.ok_or_else(|| CmdErr::new("tunnel", format!("the jump chain {} is not connected; try again", t.label())))?;
+            (Some(via), Some(crate::tunnel::lease(&st, &t)), Some(t.label()))
+        }
         None => (None, None, None),
     };
     let o = ssh::open_session(&st, r, via, lease, cols, rows, binary).await?;
@@ -587,19 +626,20 @@ pub async fn rdp_open(st: S<'_>, target: Target, width: u16, height: u16, binary
         let spec = Forward::Local { bind_addr: "127.0.0.1".into(), bind_port: 0, remote_host: r.host.clone(), remote_port: r.port };
         let (_, p) = crate::tunnel::start_forward(&st, t, &spec, &owner, true, &format!("{} (RDP {}:{})", r.title, r.host, r.port), false).await?;
         connect = ("127.0.0.1".into(), p);
-        label = Some(t.label.clone());
+        label = Some(t.label());
     }
     let params = crate::rdp::RdpParams {
-        connect, host: r.host.clone(), port: r.port, ws: r.ws.clone(), user, password, domain,
+        connect, host: r.host.clone(), port: r.port, ws: r.ws.clone(), title: r.title.clone(), user, password, domain,
         nla: r.options.get("rdp_nla").and_then(Value::as_bool).unwrap_or(true),
         width: width.max(640), height: height.max(480),
     };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (first, thread) = crate::rdp::spawn(st.inner().clone(), params, binary, rx);
-    let res = match tokio::time::timeout(std::time::Duration::from_secs(45), first).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => Err("the connection ended unexpectedly".to_string()),
-        Err(_) => { let _ = tx.send(crate::rdp::RdpIn::Close); Err("timed out waiting for the server".to_string()) }
+    // The certificate prompt happens inside the handshake; time spent on it does not count toward the limit.
+    let res = match st.timeout_excluding_prompts(std::time::Duration::from_secs(45), first).await {
+        Some(Ok(r)) => r,
+        Some(Err(_)) => Err("the connection ended unexpectedly".to_string()),
+        None => { let _ = tx.send(crate::rdp::RdpIn::Close); Err("timed out waiting for the server".to_string()) }
     };
     match res {
         Ok((w, h)) => {
@@ -612,7 +652,10 @@ pub async fn rdp_open(st: S<'_>, target: Target, width: u16, height: u16, binary
             });
             Ok(json!({"id": id, "title": r.title, "route": label, "width": w, "height": h, "color": r.color}))
         }
-        Err(m) => { crate::tunnel::stop_owner(&st, &owner).await; Err(CmdErr::new("rdp", m)) }
+        Err(m) => {
+            crate::tunnel::stop_owner(&st, &owner).await;
+            Err(CmdErr::new(if m.starts_with("cancelled:") { "cancelled" } else { "rdp" }, m))
+        }
     }
 }
 
@@ -670,7 +713,11 @@ pub async fn tunnel_start(st: S<'_>, ws: String, id: String, allow_exposed: bool
     let owner = format!("profile:{ws}:{id}");
     let mut listening = vec![];
     for f in &profile.forwards {
-        let (_, port) = crate::tunnel::start_forward(&st, &t, f, &owner, false, &profile.name, allow_exposed).await?;
+        // All or nothing: if one forward cannot start, stop the ones already listening.
+        let (_, port) = match crate::tunnel::start_forward(&st, &t, f, &owner, false, &profile.name, allow_exposed).await {
+            Ok(x) => x,
+            Err(e) => { crate::tunnel::stop_owner(&st, &owner).await; return Err(e); }
+        };
         listening.push(format!("{}:{port}", match f { Forward::Local { bind_addr, .. } | Forward::Dynamic { bind_addr, .. } => if bind_addr.is_empty() { "127.0.0.1" } else { bind_addr }, Forward::Remote { remote_bind_addr, .. } => remote_bind_addr }));
     }
     Ok(listening)
@@ -752,19 +799,71 @@ fn split_command(cmd: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Replaces `%NAME%`-style variables (ASCII case-insensitive) in one left-to-right pass over the original text.
+/// Substituted values are never scanned again, so a value containing `%HOST%` cannot loop, and byte offsets
+/// always refer to the original string.
 fn substitute(arg: &str, vars: &[(&str, String)]) -> String {
-    let mut out = arg.to_string();
-    for (k, v) in vars {
-        let pat = format!("%{k}%");
-        while let Some(i) = out.to_uppercase().find(&pat) { out.replace_range(i..i + pat.len(), v); }
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('%').and_then(|j| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(&after[..j])).map(|(_, v)| (j, v))) {
+            Some((j, v)) => { out.push_str(v); rest = &after[j + 1..]; }
+            None => { out.push('%'); rest = after; }
+        }
     }
+    out.push_str(rest);
     out
+}
+
+/// Asks before running a program named by a connection's options, unless this device already approved that exact value.
+/// Commands can come from imported files or from other people's edits to a shared vault.
+async fn approve_program(st: &AppState, conn: &str, what: &str, value: &str) -> CmdResult<()> {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(format!("{what}\0{value}")).iter().map(|b| format!("{b:02x}")).collect();
+    let known = st.settings.lock().unwrap().get("approved_programs").and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(digest.as_str())));
+    if known { return Ok(()); }
+    let label = match what { "ext_command" => "Command line", "rdp_client_path" => "RDP client", "vnc_client_path" => "VNC viewer", _ => what };
+    let answer = st.ask("confirm_program", json!({"name": conn, "what": label, "value": value})).await;
+    match answer.as_ref().and_then(Value::as_str) {
+        Some("always") => {
+            let merged = {
+                let mut s = st.settings.lock().unwrap();
+                if !s.get("approved_programs").is_some_and(Value::is_array) { s["approved_programs"] = json!([]); }
+                if let Some(a) = s["approved_programs"].as_array_mut() { a.push(json!(digest)); }
+                s.clone()
+            };
+            if let Err(e) = write_atomic(&st.config_dir.join("settings.json"), serde_json::to_string_pretty(&merged)?.as_bytes()) {
+                toast_err(st, &format!("The approval could not be saved: {e}"));
+            }
+            Ok(())
+        }
+        Some("once") => Ok(()),
+        _ => Err(CmdErr::new("cancelled", format!("{conn} was not opened: the program was not approved"))),
+    }
+}
+
+/// Only web addresses may be opened from a connection's host field.
+fn web_url(s: &str) -> Result<tauri::Url, String> {
+    let u: tauri::Url = s.parse().map_err(|_| format!("'{s}' is not a valid web address"))?;
+    if matches!(u.scheme(), "http" | "https") { Ok(u) } else { Err(format!("only http and https addresses can be opened (got {}:)", u.scheme())) }
 }
 
 /// VNC, RDP, web and external tools launch outside the app (spec sections 9.5, 10).
 #[tauri::command]
 pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
-    let t = &target;
+    let owner = format!("launch:{}", new_id());
+    let r = launch(&st, &target, &owner).await;
+    // Any failure after a forward was started must not leave it listening.
+    if r.is_err() { crate::tunnel::stop_owner(&st, &owner).await; }
+    r
+}
+
+async fn launch(st: &AppState, target: &Target, owner: &str) -> CmdResult<Value> {
+    let owner = owner.to_string();
+    let t = target;
     let (ws, id) = (t.ws.clone().unwrap_or_default(), t.conn_id.clone().unwrap_or_default());
     let (c, opts, secret) = st.with_vault(&ws, |v| {
         let snap = v.snapshot()?;
@@ -775,18 +874,18 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
     let secs = st.setting_u64("clipboard_clear_seconds", 30);
     let (mut host, mut port) = (c.host.clone(), c.effective_port());
     let r0 = ssh::Resolved { title: c.name.clone(), host: host.clone(), port, user: None, secret: Secret::default(), options: opts.clone(), ws: Some(ws.clone()), conn_id: Some(id.clone()), color: None };
-    let route = route_for(&st, &r0).await?;
-    let owner = format!("launch:{}", new_id());
+    let route = route_for(st, &r0).await?;
     let web = matches!(c.protocol, Protocol::Http | Protocol::Https);
     if let (Some(t), false) = (&route, web) {
         let spec = Forward::Local { bind_addr: "127.0.0.1".into(), bind_port: 0, remote_host: host.clone(), remote_port: port };
         let label = format!("{} ({} {host}:{port})", c.name, c.protocol.as_str().to_uppercase());
-        let (_, p) = crate::tunnel::start_forward(&st, t, &spec, &owner, true, &label, false).await?;
+        let (_, p) = crate::tunnel::start_forward(st, t, &spec, &owner, true, &label, false).await?;
         host = "127.0.0.1".into();
         port = p;
     }
     let track = |mut child: std::process::Child| {
-        let (st2, owner) = (st.inner().clone(), owner.clone());
+        // Reaps the process when it exits (no zombie) and then stops the forward it was using.
+        let (st2, owner) = (st.clone(), owner.clone());
         tokio::task::spawn_blocking(move || { let _ = child.wait(); tauri::async_runtime::block_on(crate::tunnel::stop_owner(&st2, &owner)); });
     };
     let launched = |client: &str, copied: bool| Ok(json!({"client": client, "route": null, "password_copied": copied,
@@ -794,12 +893,15 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
     let fail = |m: String| CmdErr::new("launch", m);
     match c.protocol {
         Protocol::Http | Protocol::Https => {
-            let url = if c.host.contains("://") { c.host.clone() } else {
+            let raw = if c.host.contains("://") { c.host.clone() } else {
                 let port = c.port.filter(|p| *p != c.protocol.default_port()).map(|p| format!(":{p}")).unwrap_or_default();
                 let path = opts.get("http_path").and_then(Value::as_str).filter(|s| !s.is_empty())
                     .map(|p| if p.starts_with('/') { p.to_string() } else { format!("/{p}") }).unwrap_or_default();
                 format!("{}://{}{port}{path}", c.protocol.as_str(), c.host)
             };
+            // The host field may hold a full address; never hand another scheme (file:, smb:, ms-…:) to the OS or a webview.
+            let parsed = web_url(&raw).map_err(fail)?;
+            let url = parsed.to_string();
             let system = opts.get("http_open_in").and_then(Value::as_str) == Some("system") && route.is_none();
             let copy = !user.is_empty() && secret.password.is_some();
             if copy { clipboard_with_clear(&st.app, secret.password.clone().unwrap(), secs); }
@@ -808,23 +910,23 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
                 return launched("system browser", copy);
             }
             let label = format!("web-{}", ok_crypto::random_token());
-            let mut b = tauri::WebviewWindowBuilder::new(&st.app, &label, tauri::WebviewUrl::External(url.parse().map_err(|_| fail("invalid URL".into()))?))
+            let mut b = tauri::WebviewWindowBuilder::new(&st.app, &label, tauri::WebviewUrl::External(parsed))
                 .title(format!("{} — {url}", c.name)).inner_size(1280.0, 860.0);
             if let Some(t) = &route {
                 let spec = Forward::Dynamic { bind_addr: "127.0.0.1".into(), bind_port: 0 };
-                let (_, p) = crate::tunnel::start_forward(&st, t, &spec, &owner, true, &format!("{} (web proxy)", c.name), false).await?;
+                let (_, p) = crate::tunnel::start_forward(st, t, &spec, &owner, true, &format!("{} (web proxy)", c.name), false).await?;
                 b = b.proxy_url(format!("socks5://127.0.0.1:{p}").parse().map_err(|_| fail("invalid proxy".into()))?);
             }
             let w = b.build().map_err(|e| fail(e.to_string()))?;
             let zoom = opts.get("http_zoom").and_then(Value::as_f64).unwrap_or(1.0);
             if zoom != 1.0 { let _ = w.set_zoom(zoom.clamp(0.25, 5.0)); }
-            let (st2, owner2) = (st.inner().clone(), owner.clone());
+            let (st2, owner2) = (st.clone(), owner.clone());
             w.on_window_event(move |e| {
                 if matches!(e, tauri::WindowEvent::Destroyed) { let (s, o) = (st2.clone(), owner2.clone()); tauri::async_runtime::spawn(async move { crate::tunnel::stop_owner(&s, &o).await; }); }
             });
             launched("okRemote window", copy)
         }
-        Protocol::Vnc if cfg!(target_os = "macos") => {
+        Protocol::Vnc if cfg!(target_os = "macos") && opts.get("vnc_client_path").and_then(Value::as_str).is_none_or(str::is_empty) => {
             let u = if user.is_empty() { String::new() } else { format!("{user}@") };
             open_with_system(&st.app, &format!("vnc://{u}{host}:{port}")).map_err(|_| fail("Screen Sharing could not be opened".into()))?;
             let copy = secret.password.is_some();
@@ -833,6 +935,7 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
         }
         Protocol::Vnc => {
             let custom = opts.get("vnc_client_path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            if let Some(p) = &custom { approve_program(st, &c.name, "vnc_client_path", &p.to_string_lossy()).await?; }
             let viewer = custom.or_else(find_vnc_viewer).ok_or_else(|| fail("no VNC viewer was found; install TigerVNC or set the viewer path on the connection".into()))?;
             let mut cmd = std::process::Command::new(&viewer);
             cmd.arg(format!("{host}::{port}"));
@@ -846,6 +949,7 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
             let custom = opts.get("rdp_client_path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
             let custom_name = custom.as_deref().map(|c| std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
             let custom_is_freerdp = custom_name.as_deref().is_some_and(|n| n.contains("freerdp"));
+            if let Some(p) = &custom { approve_program(st, &c.name, "rdp_client_path", p).await?; }
             let unix_other = cfg!(all(unix, not(target_os = "macos")));
             let mac_no_native = cfg!(target_os = "macos") && !std::path::Path::new("/Applications/Windows App.app").exists() && !std::path::Path::new("/Applications/Microsoft Remote Desktop.app").exists();
             if custom_is_freerdp || (custom.is_none() && (unix_other || mac_no_native)) {
@@ -867,8 +971,18 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
                 let mut child = cmd.spawn().map_err(|e| fail(format!("could not start FreeRDP: {e}")))?;
                 let piped = secret.password.is_some() && !user.is_empty();
                 if let Some(mut sin) = child.stdin.take() { if let (true, Some(pw)) = (piped, &secret.password) { use std::io::Write; let _ = writeln!(sin, "{pw}"); } }
-                let early = tokio::task::spawn_blocking(move || { std::thread::sleep(std::time::Duration::from_secs(5)); child.try_wait().ok().flatten().map(|s| (s, child)) }).await.ok().flatten();
-                if let Some((status, _)) = early {
+                drop(child.stdin.take());
+                // Watch the first seconds so a rejected sign-in or bad argument is reported, then keep the child
+                // so it is reaped and its forward stopped when it exits.
+                let (child, early) = tokio::task::spawn_blocking(move || {
+                    for _ in 0..20 {
+                        if let Ok(Some(s)) = child.try_wait() { return (child, Some(s)); }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    (child, None)
+                }).await.map_err(|e| fail(e.to_string()))?;
+                track(child);
+                if let Some(status) = early {
                     if !status.success() {
                         let tail: Vec<String> = std::fs::read_to_string(&log_path).unwrap_or_default().lines().rev().filter(|l| l.to_lowercase().contains("error") || l.contains("ERRCONNECT")).take(3).map(String::from).collect();
                         return Err(fail(format!("FreeRDP exited with an error:\n{}\nLog: {}", tail.join("\n"), log_path.display())));
@@ -886,12 +1000,19 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
             body += &format!("screen mode id:i:{}\r\nenablecredsspsupport:i:{}\r\nprompt for credentials:i:0\r\nauthentication level:i:2\r\n",
                 if opts.get("rdp_fullscreen").and_then(Value::as_bool).unwrap_or(false) { 2 } else { 1 },
                 if opts.get("rdp_nla").and_then(Value::as_bool).unwrap_or(true) { 1 } else { 0 });
-            let file = std::env::temp_dir().join(format!("okremote-{}.rdp", new_id()));
-            std::fs::write(&file, body)?;
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)); }
-            if let Some(c) = &custom { std::process::Command::new(c).arg(&file).spawn().map_err(|e| fail(format!("could not start {c}: {e}")))?; }
-            else if cfg!(target_os = "windows") { std::process::Command::new("mstsc.exe").arg(&file).spawn().map_err(|e| fail(e.to_string()))?; }
+            let file = std::env::temp_dir().join(format!("okremote-{}.rdp", ok_crypto::random_token()));
+            {
+                // Created private (0600 on Unix) and new, so no other user can read it or plant a link in its place.
+                use std::io::Write;
+                let mut oo = std::fs::OpenOptions::new();
+                oo.write(true).create_new(true);
+                #[cfg(unix)]
+                { use std::os::unix::fs::OpenOptionsExt; oo.mode(0o600); }
+                oo.open(&file)?.write_all(body.as_bytes())?;
+            }
+            // A client we start ourselves is tracked; one opened through the OS keeps its forward until stopped in Tunnels.
+            if let Some(c) = &custom { track(std::process::Command::new(c).arg(&file).spawn().map_err(|e| fail(format!("could not start {c}: {e}")))?); }
+            else if cfg!(target_os = "windows") { track(std::process::Command::new("mstsc.exe").arg(&file).spawn().map_err(|e| fail(e.to_string()))?); }
             else { open_with_system(&st.app, &file.display().to_string()).map_err(|_| fail("no application is installed to open .rdp files; install Windows App from the App Store".into()))?; }
             let cleanup = file.clone();
             tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(30)).await; let _ = std::fs::remove_file(cleanup); });
@@ -904,6 +1025,7 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
             if cmd.is_empty() { return Err(fail("this connection has no command line".into())); }
             let args = split_command(&cmd).map_err(fail)?;
             if cmd.to_uppercase().contains("%PASSWORD%") { return Err(fail("%PASSWORD% is not allowed on a command line; read $OKREMOTE_PASSWORD or stdin instead".into())); }
+            approve_program(st, &c.name, "ext_command", &cmd).await?;
             let vars = [("NAME", c.name.clone()), ("HOST", host.clone()), ("PORT", port.to_string()), ("USER", user.clone()), ("DOMAIN", secret.domain.clone().unwrap_or_default())];
             let args: Vec<String> = args.iter().map(|a| substitute(a, &vars)).collect();
             let Some((prog, rest)) = args.split_first() else { return Err(fail("this connection has no command line".into())) };
@@ -915,7 +1037,6 @@ pub async fn launch_external(st: S<'_>, target: Target) -> CmdResult<Value> {
             if let Some(dir) = opts.get("ext_working_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) { p.current_dir(dir); }
             if via == "stdin" { p.stdin(std::process::Stdio::piped()); } else { p.stdin(std::process::Stdio::null()); }
             let mut child = p.spawn().map_err(|e| fail(format!("could not start {prog}: {e}")))?;
-            let _ = &mut child;
             if via == "stdin" {
                 if let (Some(mut sin), Some(pw)) = (child.stdin.take(), &secret.password) { use std::io::Write; let _ = writeln!(sin, "{pw}"); }
             }
@@ -940,6 +1061,23 @@ mod tests {
     fn substitutes_case_insensitively() {
         let v = [("HOST", "h".to_string()), ("PORT", "22".to_string())];
         assert_eq!(substitute("%host%:%Port%", &v), "h:22");
+    }
+
+    #[test]
+    fn substitution_is_single_pass_and_unicode_safe() {
+        let v = [("NAME", "%NAME% %HOST%".to_string()), ("HOST", "h".to_string())];
+        assert_eq!(substitute("%NAME%", &v), "%NAME% %HOST%");
+        let v = [("NAME", "\u{149}".to_string()), ("HOST", "h".to_string())];
+        assert_eq!(substitute("%NAME% %HOST%", &v), "\u{149} h");
+        assert_eq!(substitute("100% %unknown% %HOST", &v), "100% %unknown% %HOST");
+        assert_eq!(substitute("a%b%HOST%", &v), "a%bh");
+    }
+
+    #[test]
+    fn only_web_urls_open() {
+        assert!(web_url("https://example.com/x").is_ok());
+        assert!(web_url("file:///etc/passwd").is_err());
+        assert!(web_url("ms-settings://x").is_err());
     }
 
     #[test]

@@ -2,10 +2,11 @@
 use chrono::Utc;
 use ok_crypto::{aad, derive_kek, open, seal, Key, KdfParams, CANARY_PLAINTEXT};
 use ok_model::*;
-use rusqlite::{params, Connection as Db, OptionalExtension};
+use rusqlite::{params, Connection as Db, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 pub const APPLICATION_ID: i64 = 0x4F4B524D;
 pub const SCHEMA_VERSION: i64 = 1;
@@ -51,6 +52,20 @@ pub struct Vault {
     actor: String,
 }
 
+/// The KDF parameters and wrapped key of a vault (see [`Vault::unlock_material`]).
+pub struct UnlockMaterial { id: String, params: KdfParams, wrapped: String }
+
+impl UnlockMaterial {
+    /// Runs the KDF and unwraps the vault key. Slow by design; call it without holding the vault lock.
+    pub fn derive(&self, passphrase: &str) -> Result<Key> {
+        let kek = derive_kek(passphrase, &self.params).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let mut raw = open(&kek, &self.wrapped, &aad(&self.id, "wrapped_key")).map_err(|_| StoreError::WrongPassphrase)?;
+        let key = Key::from_bytes(&raw);
+        raw.zeroize();
+        Ok(key?)
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE workspace (id TEXT PRIMARY KEY, name TEXT NOT NULL, schema_version INTEGER NOT NULL, kdf_params TEXT NOT NULL, wrapped_key TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE folders (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES folders(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT, icon TEXT, defaults TEXT NOT NULL DEFAULT '{}', secret_blob TEXT, sort INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1);
@@ -71,6 +86,36 @@ CREATE TABLE grants (id TEXT PRIMARY KEY, folder_id TEXT, subject TEXT, role TEX
 ";
 
 fn now() -> String { Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+
+const FOLDER_COLS: &str = "id,parent_id,name,color,icon,defaults,secret_blob IS NOT NULL,sort,version";
+const CONN_COLS: &str = "id,folder_id,name,protocol,host,port,options,tags,notes,icon,secret_blob IS NOT NULL,sort,version";
+
+fn json_object(s: &str) -> Options { serde_json::from_str::<Value>(s).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default() }
+
+fn folder_row(r: &rusqlite::Row) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?, color: r.get(3)?, icon: r.get(4)?,
+        defaults: json_object(&r.get::<_, String>(5)?), has_secret: r.get(6)?, sort: r.get(7)?, version: r.get(8)?,
+    })
+}
+
+fn conn_row(r: &rusqlite::Row) -> rusqlite::Result<Connection> {
+    Ok(Connection {
+        id: r.get(0)?, folder_id: r.get(1)?, name: r.get(2)?,
+        protocol: Protocol::parse(&r.get::<_, String>(3)?).unwrap_or(Protocol::Ssh),
+        host: r.get(4)?, port: r.get::<_, Option<i64>>(5)?.map(|p| p as u16),
+        options: json_object(&r.get::<_, String>(6)?),
+        tags: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        notes: r.get(8)?, icon: r.get(9)?, has_secret: r.get(10)?, sort: r.get(11)?, version: r.get(12)?,
+    })
+}
+
+/// `path` with `suffix` appended to the file name (for SQLite's `-wal` and `-shm` side files).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    s.into()
+}
 pub fn os_actor() -> String {
     std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "local".into())
 }
@@ -80,6 +125,15 @@ impl Vault {
         if path.exists() { return Err(StoreError::Invalid("a file already exists at that path".into())); }
         if passphrase.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
         if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
+        let r = Self::create_new(path, name, passphrase);
+        if r.is_err() {
+            // Leave nothing behind, so the user can try again with the same path.
+            for s in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(with_suffix(path, s)); }
+        }
+        r
+    }
+
+    fn create_new(path: &Path, name: &str, passphrase: &str) -> Result<Vault> {
         let params = ok_crypto::calibrate();
         let kek = derive_kek(passphrase, &params)?;
         let vault_key = Key::random();
@@ -102,7 +156,10 @@ impl Vault {
 
     /// Opens a vault file locked, or unlocked when `cached_key` passes the canary check.
     pub fn open(path: &Path, cached_key: Option<Key>) -> Result<Vault> {
-        let db = Db::open(path).map_err(|_| StoreError::NotAVault)?;
+        if !path.is_file() { return Err(StoreError::Storage(format!("{} was not found", path.display()))); }
+        // Without SQLITE_OPEN_CREATE, so a wrong path never leaves an empty database behind.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Db::open_with_flags(path, flags).map_err(|_| StoreError::NotAVault)?;
         let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0)).map_err(|_| StoreError::NotAVault)?;
         if app != APPLICATION_ID { return Err(StoreError::NotAVault); }
         let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -110,7 +167,9 @@ impl Vault {
         if ver < SCHEMA_VERSION {
             let stamp = Utc::now().format("%Y%m%d-%H%M%S");
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
-            std::fs::copy(path, path.with_file_name(format!("{stem}.pre-migration-{stamp}.okvault")))?;
+            // VACUUM INTO includes pages still in the WAL file, which a plain file copy would miss.
+            let dest = path.with_file_name(format!("{stem}.pre-migration-{stamp}.okvault"));
+            db.execute("VACUUM INTO ?", params![dest.to_string_lossy()])?;
             db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
@@ -134,12 +193,15 @@ impl Vault {
     }
 
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
+        let m = self.unlock_material()?;
+        let key = m.derive(passphrase)?;
+        self.unlock_with_key(key)
+    }
+
+    /// What is needed to derive the vault key from a passphrase. Lets callers run the slow KDF without holding a lock on the vault.
+    pub fn unlock_material(&self) -> Result<UnlockMaterial> {
         let (kdf, wrapped): (String, String) = self.db.query_row("SELECT kdf_params, wrapped_key FROM workspace", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let params: KdfParams = serde_json::from_str(&kdf)?;
-        let kek = derive_kek(passphrase, &params).map_err(|e| StoreError::Storage(e.to_string()))?;
-        let raw = open(&kek, &wrapped, &aad(&self.id, "wrapped_key")).map_err(|_| StoreError::WrongPassphrase)?;
-        self.key = Some(Key::from_bytes(&raw)?);
-        Ok(())
+        Ok(UnlockMaterial { id: self.id.clone(), params: serde_json::from_str(&kdf)?, wrapped })
     }
 
     pub fn lock(&mut self) { self.key = None; }
@@ -159,6 +221,7 @@ impl Vault {
 
     pub fn change_passphrase(&mut self, old: &str, new: &str) -> Result<()> {
         self.writable()?;
+        if new.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
         let (kdf, wrapped): (String, String) = self.db.query_row("SELECT kdf_params, wrapped_key FROM workspace", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let params: KdfParams = serde_json::from_str(&kdf)?;
         let kek = derive_kek(old, &params).map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -200,21 +263,10 @@ impl Vault {
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.key()?;
         let mut snap = Snapshot::default();
-        let mut st = self.db.prepare("SELECT id,parent_id,name,color,icon,defaults,secret_blob IS NOT NULL,sort,version FROM folders")?;
-        snap.folders = st.query_map([], |r| Ok(Folder {
-            id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?, color: r.get(3)?, icon: r.get(4)?,
-            defaults: serde_json::from_str::<Value>(&r.get::<_, String>(5)?).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default(),
-            has_secret: r.get(6)?, sort: r.get(7)?, version: r.get(8)?,
-        }))?.collect::<std::result::Result<_, _>>()?;
-        let mut st = self.db.prepare("SELECT id,folder_id,name,protocol,host,port,options,tags,notes,icon,secret_blob IS NOT NULL,sort,version FROM connections")?;
-        snap.connections = st.query_map([], |r| Ok(Connection {
-            id: r.get(0)?, folder_id: r.get(1)?, name: r.get(2)?,
-            protocol: Protocol::parse(&r.get::<_, String>(3)?).unwrap_or(Protocol::Ssh),
-            host: r.get(4)?, port: r.get::<_, Option<i64>>(5)?.map(|p| p as u16),
-            options: serde_json::from_str::<Value>(&r.get::<_, String>(6)?).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default(),
-            tags: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-            notes: r.get(8)?, icon: r.get(9)?, has_secret: r.get(10)?, sort: r.get(11)?, version: r.get(12)?,
-        }))?.collect::<std::result::Result<_, _>>()?;
+        let mut st = self.db.prepare(&format!("SELECT {FOLDER_COLS} FROM folders"))?;
+        snap.folders = st.query_map([], folder_row)?.collect::<std::result::Result<_, _>>()?;
+        let mut st = self.db.prepare(&format!("SELECT {CONN_COLS} FROM connections"))?;
+        snap.connections = st.query_map([], conn_row)?.collect::<std::result::Result<_, _>>()?;
         let mut st = self.db.prepare("SELECT id,name,spec,chain,version FROM tunnels")?;
         snap.tunnels = st.query_map([], |r| {
             let spec: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
@@ -245,11 +297,25 @@ impl Vault {
         Ok(())
     }
 
+    /// One folder by id (a single-row query, so bulk saves stay linear).
     pub fn folder_get(&self, id: &str) -> Result<Option<Folder>> {
-        Ok(self.snapshot()?.folders.into_iter().find(|f| f.id == id))
+        self.key()?;
+        Ok(self.db.query_row(&format!("SELECT {FOLDER_COLS} FROM folders WHERE id=?"), params![id], folder_row).optional()?)
     }
+    /// One connection by id.
     pub fn conn_get(&self, id: &str) -> Result<Option<Connection>> {
-        Ok(self.snapshot()?.connections.into_iter().find(|c| c.id == id))
+        self.key()?;
+        Ok(self.db.query_row(&format!("SELECT {CONN_COLS} FROM connections WHERE id=?"), params![id], conn_row).optional()?)
+    }
+
+    /// Runs `f` in one transaction: all of its writes land, or none do.
+    pub fn atomic<T>(&self, f: impl FnOnce(&Vault) -> Result<T>) -> Result<T> {
+        // Already inside an outer transaction: join it instead of failing on a nested BEGIN.
+        if !self.db.is_autocommit() { return f(self); }
+        let tx = self.db.unchecked_transaction()?;
+        let out = f(self)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn folder_save(&self, mut f: Folder) -> Result<Folder> {
@@ -303,9 +369,17 @@ impl Vault {
 
     pub fn folder_delete(&self, id: &str) -> Result<()> {
         self.writable()?;
-        let before = self.folder_get(id)?;
-        self.db.execute("DELETE FROM folders WHERE id=?", params![id])?;
-        self.audit("folder.delete", id, json!({"before": before}))
+        let snap = self.snapshot()?;
+        let before = snap.folder(id).cloned();
+        // Record what the cascade removes, so the audit log shows every connection that went with the folder.
+        let inside = |fid: Option<&str>| snap.ancestors(fid).iter().any(|a| a.id == id);
+        let folders: Vec<&str> = snap.folders.iter().filter(|f| f.id != id && inside(Some(&f.id))).map(|f| f.id.as_str()).collect();
+        let conns: Vec<Value> = snap.connections.iter().filter(|c| inside(c.folder_id.as_deref()))
+            .map(|c| json!({"id": c.id, "name": c.name, "host": c.host})).collect();
+        self.atomic(|v| {
+            v.db.execute("DELETE FROM folders WHERE id=?", params![id])?;
+            v.audit("folder.delete", id, json!({"before": before, "removed_folders": folders, "removed_connections": conns}))
+        })
     }
 
     pub fn conn_delete(&self, id: &str) -> Result<()> {
@@ -402,7 +476,10 @@ impl Vault {
             t.version = 1;
         } else {
             let n = self.db.execute("UPDATE tunnels SET name=?,spec=?,chain=?,version=version+1 WHERE id=? AND version=?", params![t.name, spec, chain, t.id, t.version])?;
-            if n == 0 { return Err(StoreError::NotFound); }
+            if n == 0 {
+                let cur = self.snapshot()?.tunnels.into_iter().find(|x| x.id == t.id);
+                return Err(match cur { Some(c) => StoreError::Conflict(serde_json::to_value(c)?), None => StoreError::NotFound });
+            }
             t.version += 1;
         }
         self.audit("tunnel.save", &t.id, json!({"after": t}))?;
@@ -421,7 +498,10 @@ impl Vault {
             p.version = 1;
         } else {
             let n = self.db.execute("UPDATE terminal_profiles SET name=?,spec=?,version=version+1 WHERE id=? AND version=?", params![p.name, spec, p.id, p.version])?;
-            if n == 0 { return Err(StoreError::NotFound); }
+            if n == 0 {
+                let cur = self.snapshot()?.terminal_profiles.into_iter().find(|x| x.id == p.id);
+                return Err(match cur { Some(c) => StoreError::Conflict(serde_json::to_value(c)?), None => StoreError::NotFound });
+            }
             p.version += 1;
         }
         self.audit("profile.save", &p.id, json!({"name": p.name}))?;
@@ -466,7 +546,8 @@ impl Vault {
     pub fn backup_rotating(&self, config_dir: &Path, keep: usize) -> Result<Option<PathBuf>> {
         if keep == 0 { return Ok(None); }
         let dir = config_dir.join("backups").join(&self.id);
-        let file = dir.join(format!("{}.okvault", Utc::now().format("%Y%m%d-%H%M%S")));
+        // Millisecond names: two backups in the same second would otherwise collide (VACUUM INTO refuses an existing file).
+        let file = dir.join(format!("{}.okvault", Utc::now().format("%Y%m%d-%H%M%S-%3f")));
         self.backup_to(&file)?;
         let mut all: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "okvault")).collect();
@@ -563,5 +644,70 @@ mod tests {
         let dir = v.backup_rotating(d.path(), 1).unwrap().unwrap();
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
         assert!(matches!(Vault::open(&d.path().join("missing"), None), Err(_)));
+        assert!(!d.path().join("missing").exists(), "opening a missing path must not create a file");
+        v.backup_rotating(d.path(), 5).unwrap();
+        v.backup_rotating(d.path(), 5).unwrap();
+    }
+
+    fn folder(name: &str, parent: Option<String>) -> Folder {
+        Folder { id: new_id(), parent_id: parent, name: name.into(), color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 0, version: 0 }
+    }
+    fn conn(name: &str, folder: Option<String>) -> Connection {
+        Connection { id: new_id(), folder_id: folder, name: name.into(), protocol: Protocol::Ssh, host: "h".into(), port: None, options: Default::default(), tags: vec![], notes: "".into(), icon: None, has_secret: false, sort: 0, version: 0 }
+    }
+
+    #[test]
+    fn atomic_rolls_back_and_nests() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        let f = folder("keep", None);
+        let r: Result<()> = v.atomic(|v| {
+            v.folder_save(f.clone())?;
+            v.atomic(|v| v.conn_save(conn("inner", None)).map(|_| ()))?;
+            v.folder_save(f.clone()).map(|_| ()) // same id again: fails
+        });
+        assert!(r.is_err());
+        let snap = v.snapshot().unwrap();
+        assert!(snap.folders.iter().all(|x| x.name != "keep"));
+        assert!(snap.connections.iter().all(|x| x.name != "inner"));
+    }
+
+    #[test]
+    fn delete_audit_lists_cascaded_connections() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        let top = v.folder_save(folder("top", None)).unwrap();
+        let sub = v.folder_save(folder("sub", Some(top.id.clone()))).unwrap();
+        let c = v.conn_save(conn("deep", Some(sub.id.clone()))).unwrap();
+        v.folder_delete(&top.id).unwrap();
+        let log = v.audit_list(10).unwrap();
+        let e = log.iter().find(|e| e.action == "folder.delete").unwrap();
+        assert_eq!(e.detail["removed_connections"][0]["id"], c.id.as_str());
+        assert_eq!(e.detail["removed_folders"][0], sub.id.as_str());
+    }
+
+    #[test]
+    fn tunnel_and_profile_conflicts() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        let t = v.tunnel_save(TunnelProfile { id: new_id(), name: "t".into(), chain: vec![], forwards: vec![], auto_start: false, version: 0 }).unwrap();
+        v.tunnel_save(TunnelProfile { name: "t2".into(), ..t.clone() }).unwrap();
+        assert!(matches!(v.tunnel_save(t), Err(StoreError::Conflict(_))));
+        let p = v.profile_save(TerminalProfile { id: new_id(), name: "p".into(), spec: Value::Null, version: 0 }).unwrap();
+        v.profile_save(TerminalProfile { name: "p2".into(), ..p.clone() }).unwrap();
+        assert!(matches!(v.profile_save(p), Err(StoreError::Conflict(_))));
+    }
+
+    #[test]
+    fn unlock_material_and_empty_passphrase() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fast_vault(d.path());
+        assert!(matches!(v.change_passphrase("correct horse", ""), Err(StoreError::Invalid(_))));
+        let m = v.unlock_material().unwrap();
+        assert!(matches!(m.derive("nope"), Err(StoreError::WrongPassphrase)));
+        let k = m.derive("correct horse").unwrap();
+        v.lock();
+        v.unlock_with_key(k).unwrap();
+        assert!(!v.is_locked());
     }
 }
