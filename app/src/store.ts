@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { Settings, Snapshot, Tab, PaneNode, PromptMsg, Toast, WsInfo } from './types';
+import type { Settings, Snapshot, Tab, PaneNode, PromptMsg, Toast, UpdateInfo, WsInfo } from './types';
 
 export interface Editor { ws: string; kind: 'conn' | 'folder'; id: string; blank?: any }
 export interface DialogState { name: string; props?: any }
@@ -26,6 +26,8 @@ export interface State {
   dialog: DialogState | null;
   palette: boolean;
   prompts: PromptMsg[];
+  /** Result of the last update check, if one ran this session. */
+  update: UpdateInfo | null;
   toasts: Toast[];
   menu: MenuState | null;
   tunnels: any;
@@ -36,7 +38,7 @@ export interface State {
 const defaultSettings = {
   theme: 'system', accent: '#9fcdba', density: 'comfortable', ui_scale: 1, startup_mode: 'last', pinned_workspace: null,
   recent_workspaces: [], last_open_workspaces: [], auto_lock_minutes: 15, lock_on_sleep: true, confirm_tab_close: true,
-  backup_retention: 10, clipboard_clear_seconds: 30,
+  backup_retention: 10, clipboard_clear_seconds: 30, check_updates_on_startup: false, update_include_prereleases: true,
   terminal: {
     fontFamily: 'Menlo', fontSize: 13, fontWeight: 'normal', lineHeight: 1.15, scheme: 'OkRemote Dark', cursorStyle: 'block',
     cursorBlink: true, scrollback: 10000, opacity: 1, bell: 'visual', copyOnSelect: false, rightClickPaste: true,
@@ -51,7 +53,7 @@ export const rootLeaf = (): PaneNode => ({ kind: 'leaf', id: 'pane-1', tabs: [],
 let state: State = {
   ready: false, info: null, settings: defaultSettings, workspaces: {}, wsOrder: [], tabs: {}, root: rootLeaf(),
   activePane: 'pane-1', selection: [], focus: null, anchor: null, filter: '', chips: [], chipsOpen: false, expanded: {},
-  editor: null, dialog: null, palette: false, prompts: [], toasts: [], menu: null, tunnels: null, firstRun: false, searchOpen: {},
+  editor: null, dialog: null, palette: false, prompts: [], update: null, toasts: [], menu: null, tunnels: null, firstRun: false, searchOpen: {},
 };
 
 const listeners = new Set<() => void>();

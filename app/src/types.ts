@@ -28,6 +28,7 @@ export interface Settings {
   startup_mode: 'last' | 'pinned' | 'chooser'; pinned_workspace: string | null; recent_workspaces: string[];
   last_open_workspaces: string[]; auto_lock_minutes: number; lock_on_sleep: boolean; confirm_tab_close: boolean;
   backup_retention: number; clipboard_clear_seconds: number; terminal: TermSettings;
+  check_updates_on_startup: boolean; update_include_prereleases: boolean;
   custom_schemes: { name: string; colors: Record<string, string> }[]; keybindings: Record<string, string>;
   sidebar_width: number; sidebar_collapsed: boolean; recents: { ws: string; id: string; at: number }[];
   last_tabs: { ws: string | null; id: string | null; quick: string | null }[];
@@ -45,6 +46,7 @@ export type PaneNode =
   | { kind: 'leaf'; id: string; tabs: string[]; active: string | null }
   | { kind: 'split'; id: string; dir: 'row' | 'column'; ratio: number; a: PaneNode; b: PaneNode };
 
+export interface UpdateInfo { current: string; latest: string | null; newer: boolean; url: string | null; published_at: string | null; prerelease: boolean }
 export interface PromptMsg { id: string; kind: string; [k: string]: any }
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 export interface ApiError { code: string; message: string; detail?: any }

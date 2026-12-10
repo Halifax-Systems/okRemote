@@ -4,7 +4,7 @@ import { call, Channel, errText, isApiError, listen } from './api';
 import { getState, setState, rootLeaf, type State } from './store';
 import { TermController } from './terminal';
 import { RdpController, isNormalClose } from './rdp';
-import type { Conn, Folder, PaneNode, PromptMsg, Settings, Snapshot, Tab, Target, WsInfo } from './types';
+import type { Conn, Folder, PaneNode, PromptMsg, Settings, Snapshot, Tab, Target, WsInfo, UpdateInfo } from './types';
 
 // ------------------------------------------------------------------ toasts, dialogs
 
@@ -767,6 +767,20 @@ export function startAutoLock() {
 // ------------------------------------------------------------------ boot
 
 let booted = false;
+/** Asks the core to compare this version with the newest GitHub release. */
+export async function checkForUpdates(): Promise<UpdateInfo> {
+  const r = await call<UpdateInfo>('update_check');
+  setState({ update: r });
+  return r;
+}
+
+/** Opens a release page; only links under the project's GitHub releases are allowed. */
+export async function openReleasePage(url: string | null) {
+  const safe = url && url.startsWith('https://github.com/Halifax-Systems/okRemote/releases') ? url : 'https://github.com/Halifax-Systems/okRemote/releases';
+  const { openUrl } = await import('@tauri-apps/plugin-opener');
+  await openUrl(safe);
+}
+
 export async function boot() {
   if (booted) return;
   booted = true;
@@ -792,6 +806,10 @@ export async function boot() {
     for (const p of paths) { try { await openWorkspacePath(p); } catch (e) { toast(`Could not open ${p}: ${errText(e)}`, 'error', 8000); } }
     await refreshWorkspaces();
     if (settings.restore_tabs === 'always') await restoreTabs();
+    // Off by default. A failure here stays silent; the About dialog reports errors when checking by hand.
+    if (settings.check_updates_on_startup) {
+      void checkForUpdates().then((u) => { if (u.newer) toast(`okRemote ${u.latest} is available. Open About okRemote in the main menu to download it.`, 'info', 12000); }).catch(() => {});
+    }
   } catch (e) {
     setState({ firstRun: true });
     toast(`Startup problem: ${errText(e)}`, 'error', 10000);

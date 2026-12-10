@@ -40,3 +40,5 @@ ironrdp-tls = { version = "0.3", features = ["rustls"] }
 ironrdp-tokio = "0.12"
 smallvec = "1"
 sspi = "0.23"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+semver = "1"
