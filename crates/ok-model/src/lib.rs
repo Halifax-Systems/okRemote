@@ -207,6 +207,9 @@ impl Secret {
 
 pub const NON_INHERITING: [&str; 2] = ["pinned", "auto_open"];
 
+/// Options that name a program to run on this computer. Values from imports or shared vaults need the user's approval.
+pub const PROGRAM_OPTIONS: [&str; 3] = ["ext_command", "rdp_client_path", "vnc_client_path"];
+
 impl Snapshot {
     pub fn folder(&self, id: &str) -> Option<&Folder> { self.folders.iter().find(|f| f.id == id) }
     pub fn connection(&self, id: &str) -> Option<&Connection> { self.connections.iter().find(|c| c.id == id) }
@@ -263,13 +266,15 @@ pub struct QuickTarget {
     pub name: String,
 }
 
-fn pct_decode(s: &str) -> String {
+/// Decodes `%XX` escapes. Works on bytes, so a `%` followed by a multi-byte character never panics.
+pub fn pct_decode(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 + 0 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push(hi << 4 | lo); i += 3; continue; }
         }
         out.push(b[i]);
         i += 1;
@@ -389,5 +394,14 @@ mod tests {
         assert!(parse_quick("host:70000").is_err());
         assert!(parse_quick("ssh://host/path").is_err());
         assert_eq!(parse_quick("a%40b@h").unwrap().user.as_deref(), Some("a@b"));
+    }
+
+    #[test]
+    fn pct_decode_multibyte_does_not_panic() {
+        assert_eq!(pct_decode("%a\u{e9}"), "%a\u{e9}");
+        assert_eq!(pct_decode("x%"), "x%");
+        assert_eq!(pct_decode("%4"), "%4");
+        assert_eq!(pct_decode("%41%42"), "AB");
+        assert_eq!(parse_quick("%a\u{e9}@h").unwrap().host, "h");
     }
 }

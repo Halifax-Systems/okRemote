@@ -7,6 +7,7 @@ use russh::{ChannelMsg, Disconnect};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::Emitter;
 use tokio::sync::mpsc;
 
 pub type RemoteMap = Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>;
@@ -37,7 +38,8 @@ impl client::Handler for Handler {
                     }
                 });
             }
-            None => { reply.accept().await; }
+            // A port we never asked the server to forward: dropping `reply` rejects the channel.
+            None => drop(reply),
         }
         Ok(())
     }
@@ -75,9 +77,9 @@ impl client::Handler for Handler {
                 match &self.ws {
                     Some(ws) => { let _ = self.state.with_vault(ws, |v| v.hostkey_trust(&host, self.port, &key_type, &fp)); }
                     None => {
-                        let mut all = self.state.device_hostkeys();
-                        all.push(entry);
-                        let _ = self.state.save_device_hostkeys(&all);
+                        if let Err(e) = self.state.trust_device_hostkey(entry) {
+                            let _ = self.state.app.emit("toast", json!({"kind": "error", "text": format!("The host key was not saved: {}", e.message)}));
+                        }
                     }
                 }
                 Ok(true)
@@ -165,13 +167,14 @@ pub async fn connect_handle(state: &AppState, r: &Resolved, via: Option<&client:
             }
         }
     };
-    let mut handle = match tokio::time::timeout(std::time::Duration::from_secs(20), attempt).await {
-        Err(_) => return Err(CmdErr::new("ssh", format!("timed out connecting to {}:{}", r.host, r.port))),
-        Ok(Err(e)) => {
+    // Time spent answering the host-key prompt (which runs inside the handshake) does not count toward the limit.
+    let mut handle = match state.timeout_excluding_prompts(std::time::Duration::from_secs(20), attempt).await {
+        None => return Err(CmdErr::new("ssh", format!("timed out connecting to {}:{}", r.host, r.port))),
+        Some(Err(e)) => {
             if let Some(f) = failure.lock().unwrap().take() { return Err(f); }
             return Err(CmdErr::new("ssh", format!("could not reach {}:{}: {e}", r.host, r.port)));
         }
-        Ok(Ok(h)) => h,
+        Some(Ok(h)) => h,
     };
 
     authenticate(state, &mut handle, &user, &secret, o, r, &label).await?;
@@ -195,7 +198,11 @@ pub async fn open_session(state: &AppState, r: Resolved, via: Option<Arc<client:
         let safe: String = r.title.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_.".contains(ch) { ch } else { '_' }).collect();
         std::fs::create_dir_all(&dir).ok();
         let p = dir.join(format!("{safe}-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-        std::fs::File::create(&p).ok().map(|f| (p, f))
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; oo.mode(0o600); }
+        oo.open(&p).ok().map(|f| (p, f))
     } else { None };
     let log_timestamps = o.get("session_log_timestamps").and_then(Value::as_bool).unwrap_or(false);
     let log_path = log_file.as_ref().map(|(p, _)| p.display().to_string());
@@ -226,7 +233,9 @@ pub async fn open_session(state: &AppState, r: Resolved, via: Option<Arc<client:
                         let _ = out.send(InvokeResponseBody::Raw(data.to_vec()));
                     }
                     Some(ChannelMsg::ExitStatus { exit_status: s }) => exit_status = Some(s),
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    // The exit status often arrives after EOF, so keep reading until the channel closes.
+                    Some(ChannelMsg::Eof) => {}
+                    Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 },
                 inp = rx.recv() => match inp {
@@ -289,20 +298,29 @@ async fn authenticate(state: &AppState, h: &mut client::Handle<Handler>, user: &
     if auto && (secret.private_key.is_some() || opt_str(o, "key_file").is_some()) || method == "key" {
         let text = match (&secret.private_key, opt_str(o, "key_file")) {
             (Some(k), _) => Some((k.clone(), "stored key".to_string())),
-            (None, Some(f)) => std::fs::read_to_string(expand_home(&f)).ok().map(|t| (t, f)),
+            (None, Some(f)) => match std::fs::read_to_string(expand_home(&f)) {
+                Ok(t) => Some((t, f)),
+                Err(e) if !auto => return Err(CmdErr::new("auth", format!("could not read the key file {f}: {e}"))),
+                Err(_) => None,
+            },
             _ => None,
         };
         if let Some((text, name)) = text {
             let mut pass = secret.key_passphrase.clone();
+            let mut asked = 0;
             let key = loop {
                 match keys::decode_secret_key(&text, pass.as_deref()) {
                     Ok(k) => break Some(k),
-                    Err(keys::Error::KeyIsEncrypted) if pass.is_none() => {
-                        match state.ask("key_passphrase", json!({"host": r.host, "key": name, "label": label})).await.and_then(|v| v.as_str().map(String::from)) {
+                    // Encrypted and no passphrase yet, or the passphrase was wrong: ask (a few times at most).
+                    Err(e) if asked < 3 && (matches!(e, keys::Error::KeyIsEncrypted) || pass.is_some()) => {
+                        let retry = pass.is_some();
+                        asked += 1;
+                        match state.ask("key_passphrase", json!({"host": r.host, "key": name, "label": label, "retry": retry})).await.and_then(|v| v.as_str().map(String::from)) {
                             Some(p) => pass = Some(p),
                             None => return Err(CmdErr::new("cancelled", "cancelled")),
                         }
                     }
+                    Err(e) if !auto => return Err(CmdErr::new("auth", format!("could not use the key {name}: {e}"))),
                     Err(_) => break None,
                 }
             };
@@ -322,6 +340,7 @@ async fn authenticate(state: &AppState, h: &mut client::Handle<Handler>, user: &
     }
 
     // password
+    let mut password_tried = false;
     if method == "password" || auto {
         let mut pw = secret.password.clone();
         if pw.is_none() && method == "password" {
@@ -329,6 +348,7 @@ async fn authenticate(state: &AppState, h: &mut client::Handle<Handler>, user: &
             if pw.is_none() { return Err(CmdErr::new("cancelled", "cancelled")); }
         }
         if let Some(p) = &pw {
+            password_tried = true;
             if h.authenticate_password(user, p.clone()).await.map_err(io)?.success() { return Ok(()); }
         }
         if !auto { return Err(fail()); }
@@ -337,7 +357,8 @@ async fn authenticate(state: &AppState, h: &mut client::Handle<Handler>, user: &
     // keyboard-interactive
     if method == "keyboard_interactive" || auto {
         let mut resp = h.authenticate_keyboard_interactive_start(user, None).await.map_err(io)?;
-        let mut used_stored = false;
+        // Don't send the stored password a second time if password authentication already rejected it.
+        let mut used_stored = password_tried;
         for _ in 0..10 {
             match resp {
                 KeyboardInteractiveAuthResponse::Success => return Ok(()),

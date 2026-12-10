@@ -654,7 +654,18 @@ function PromptView({ p }: { p: any }) {
     return (
       <Modal title={p.kind === 'password' ? 'Password' : 'Private key passphrase'} subtitle={p.kind === 'password' ? `${p.user}@${p.host} · ${p.label}` : `Key: ${p.key || 'stored key'}`} onClose={cancel}
         footer={<><button onClick={cancel}>Cancel</button><button className="primary" onClick={() => respondPrompt(p.id, v)}>OK</button></>}>
+        {p.retry && <div className="danger-text">That passphrase did not unlock the key. Try again.</div>}
         <input type="password" autoFocus value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && respondPrompt(p.id, v)} />
+      </Modal>
+    );
+  }
+  if (p.kind === 'confirm_program') {
+    return (
+      <Modal title="Run a program?" width="wide" onClose={cancel}
+        footer={<><button onClick={cancel}>Cancel</button><button onClick={() => respondPrompt(p.id, 'once')}>Run once</button><button className="primary" onClick={() => respondPrompt(p.id, 'always')}>Always allow</button></>}>
+        <div>{p.name} wants to start a program on this computer. Settings like this can come from an imported file or from someone else who edits a shared workspace, so check it before you allow it.</div>
+        <Field label={p.what}><div className="codebox selectable">{p.value}</div></Field>
+        <div className="dim small">“Always allow” remembers this exact value on this device. Any change to it asks again.</div>
       </Modal>
     );
   }

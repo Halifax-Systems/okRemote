@@ -65,9 +65,17 @@ impl KdfParams {
     }
 }
 
+/// Upper bounds for parameters read from a vault file, so a crafted file cannot make unlocking exhaust memory or hang.
+pub const MAX_M_COST_KIB: u32 = 1024 * 1024;
+pub const MAX_T_COST: u32 = 64;
+pub const MAX_P_COST: u32 = 64;
+
 pub fn derive_kek(passphrase: &str, p: &KdfParams) -> Result<Key, CryptoError> {
     if p.alg != "argon2id" {
         return Err(CryptoError::Kdf(p.alg.clone()));
+    }
+    if p.m_cost > MAX_M_COST_KIB || p.t_cost > MAX_T_COST || p.p_cost > MAX_P_COST {
+        return Err(CryptoError::Kdf(format!("parameters out of range (m={} KiB, t={}, p={})", p.m_cost, p.t_cost, p.p_cost)));
     }
     let salt = B64.decode(&p.salt).map_err(|e| CryptoError::Format(e.to_string()))?;
     let params = Params::new(p.m_cost, p.t_cost, p.p_cost, Some(32)).map_err(|e| CryptoError::Kdf(e.to_string()))?;
@@ -159,5 +167,15 @@ mod tests {
         assert_eq!(a.as_bytes(), b.as_bytes());
         p.alg = "scrypt".into();
         assert!(derive_kek("pw", &p).is_err());
+    }
+
+    #[test]
+    fn kdf_rejects_oversized_params() {
+        let mut p = KdfParams::new(1);
+        p.m_cost = MAX_M_COST_KIB + 1;
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+        let mut p = KdfParams::new(MAX_T_COST + 1);
+        p.m_cost = 1024;
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
     }
 }

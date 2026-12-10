@@ -24,8 +24,11 @@ impl Health {
 
 pub struct Transport {
     pub key: String,
-    pub label: String,
-    chain: Vec<Resolved>,
+    label: Mutex<String>,
+    /// Workspace the hops come from; reconnects stop while it is locked.
+    ws: String,
+    /// Latest resolved hops. Replaced on every `transport_for`, so edits to a hop apply on the next connect.
+    chain: Mutex<Vec<Resolved>>,
     hops: RwLock<Vec<Arc<Handle<Handler>>>>,
     health: Mutex<Health>,
     users: AtomicUsize,
@@ -38,6 +41,8 @@ pub struct Transport {
 
 impl Transport {
     pub fn health(&self) -> Health { self.health.lock().unwrap().clone() }
+    /// Hop names joined with arrows, for the UI.
+    pub fn label(&self) -> String { self.label.lock().unwrap().clone() }
     pub async fn last(&self) -> Option<Arc<Handle<Handler>>> {
         let h = self.hops.read().await.last().cloned()?;
         (!h.is_closed()).then_some(h)
@@ -81,9 +86,10 @@ async fn connect_chain(state: &AppState, t: &Arc<Transport>) -> CmdResult<()> {
     let _g = t.connect_lock.lock().await;
     if t.last().await.is_some() { return Ok(()); }
     set_health(state, t, Health::Connecting);
+    let chain = t.chain.lock().unwrap().clone();
     let mut hops: Vec<Arc<Handle<Handler>>> = vec![];
-    for (i, hop) in t.chain.iter().enumerate() {
-        let remote = (i == t.chain.len() - 1).then(|| t.remote.clone());
+    for (i, hop) in chain.iter().enumerate() {
+        let remote = (i == chain.len() - 1).then(|| t.remote.clone());
         match connect_handle(state, hop, hops.last().map(|h| h.as_ref()), remote).await {
             Ok(h) => hops.push(Arc::new(h)),
             Err(e) => { set_health(state, t, Health::Failed(e.message.clone())); return Err(e); }
@@ -102,15 +108,19 @@ async fn connect_chain(state: &AppState, t: &Arc<Transport>) -> CmdResult<()> {
 pub async fn transport_for(state: &AppState, ws: &str, chain: Vec<(String, Resolved)>) -> CmdResult<Arc<Transport>> {
     if chain.is_empty() { return Err(CmdErr::new("tunnel", "the tunnel profile has no SSH hops")); }
     let key = format!("{ws}:{}", chain.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(","));
+    let resolved: Vec<Resolved> = chain.iter().map(|(_, r)| r.clone()).collect();
     let t = {
         let mut m = state.tunnels.transports.lock().unwrap();
         m.entry(key.clone()).or_insert_with(|| Arc::new(Transport {
-            key: key.clone(), label: chain.iter().map(|(_, r)| r.title.clone()).collect::<Vec<_>>().join(" → "),
-            chain: chain.iter().map(|(_, r)| r.clone()).collect(), hops: RwLock::new(vec![]), health: Mutex::new(Health::Idle),
+            key: key.clone(), label: Mutex::new(String::new()), ws: ws.to_string(),
+            chain: Mutex::new(vec![]), hops: RwLock::new(vec![]), health: Mutex::new(Health::Idle),
             users: AtomicUsize::new(0), idle_since: Mutex::new(None), remote: Default::default(), remote_fwds: Default::default(),
             connect_lock: Default::default(), reconnecting: AtomicBool::new(false),
         })).clone()
     };
+    // Always take the freshly resolved hops: a fixed password or host applies to the next (re)connect.
+    *t.chain.lock().unwrap() = resolved;
+    *t.label.lock().unwrap() = chain.iter().map(|(_, r)| r.title.clone()).collect::<Vec<_>>().join(" → ");
     connect_chain(state, &t).await?;
     Ok(t)
 }
@@ -184,7 +194,8 @@ async fn handle_conn(mut sock: TcpStream, t: &Transport, target: Option<(String,
     let socks = target.is_none();
     let (host, port) = match target {
         Some(x) => x,
-        None => match socks5(&mut sock).await { Some(x) => x, None => return },
+        // A client that connects and never finishes the handshake must not hold the task open forever.
+        None => match tokio::time::timeout(Duration::from_secs(15), socks5(&mut sock)).await { Ok(Some(x)) => x, _ => return },
     };
     let reply = |code: u8| [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
     match open_via(t, &host, port).await {
@@ -245,16 +256,29 @@ pub fn status(state: &AppState) -> Value {
     let forwards: Vec<Value> = state.tunnels.forwards.lock().unwrap().values().map(|f| {
         let h = f.transport.health();
         json!({"id": f.id, "label": f.label, "kind": f.kind, "listen": f.listen, "target": f.target, "transport_key": f.transport.key,
-            "transport_label": f.transport.label, "health": h.name(), "error": match &h { Health::Failed(e) | Health::Reconnecting(_, e) => Some(e.clone()), _ => None },
+            "transport_label": f.transport.label(), "health": h.name(), "error": match &h { Health::Failed(e) | Health::Reconnecting(_, e) => Some(e.clone()), _ => None },
             "retry": if let Health::Reconnecting(n, _) = h { Some(n) } else { None },
             "active": f.active.load(Ordering::SeqCst), "auto": f.auto, "owner": f.owner })
     }).collect();
     let transports: Vec<Value> = state.tunnels.transports.lock().unwrap().values().map(|t| {
         let h = t.health();
-        json!({"key": t.key, "label": t.label, "health": h.name(), "users": t.users.load(Ordering::SeqCst),
+        json!({"key": t.key, "label": t.label(), "health": h.name(), "users": t.users.load(Ordering::SeqCst),
             "error": match &h { Health::Failed(e) | Health::Reconnecting(_, e) => Some(e.clone()), _ => None } })
     }).collect();
     json!({"forwards": forwards, "transports": transports})
+}
+
+/// True when the workspace is closed or locked.
+fn workspace_locked(state: &AppState, ws: &str) -> bool {
+    state.vault(ws).map(|v| v.lock().unwrap().is_locked()).unwrap_or(true)
+}
+
+/// Drops decrypted credentials cached for a workspace's transports (on lock or close).
+/// Open connections stay up; a reconnect needs the workspace unlocked again.
+pub fn forget_workspace(state: &AppState, ws: &str) {
+    for t in state.tunnels.transports.lock().unwrap().values().filter(|t| t.ws == ws) {
+        for r in t.chain.lock().unwrap().iter_mut() { r.secret = ok_model::Secret::default(); }
+    }
 }
 
 /// Wakes every 3 s: reconnect dropped transports that have users, close idle ones.
@@ -269,6 +293,9 @@ pub fn start_monitor(state: AppState) {
                 if users == 0 {
                     let idle = t.idle_since.lock().unwrap().map_or(false, |i| i.elapsed() > Duration::from_secs(60));
                     if up && idle { t.hops.write().await.clear(); set_health(&state, &t, Health::Idle); }
+                } else if up && t.last().await.is_none() && workspace_locked(&state, &t.ws) {
+                    // Don't sign in again with credentials from a workspace the user has locked.
+                    set_health(&state, &t, Health::Failed("connection lost; the workspace is locked".into()));
                 } else if up && t.last().await.is_none() && !t.reconnecting.swap(true, Ordering::SeqCst) {
                     let (st, t2) = (state.clone(), t.clone());
                     tokio::spawn(async move {
@@ -276,6 +303,11 @@ pub fn start_monitor(state: AppState) {
                             set_health(&st, &t2, Health::Reconnecting(n, "connection lost".into()));
                             tokio::time::sleep(Duration::from_secs(2u64.pow(n.min(6)).min(60))).await;
                             if t2.users.load(Ordering::SeqCst) == 0 { set_health(&st, &t2, Health::Idle); t2.reconnecting.store(false, Ordering::SeqCst); return; }
+                            if workspace_locked(&st, &t2.ws) {
+                                set_health(&st, &t2, Health::Failed("connection lost; the workspace is locked".into()));
+                                t2.reconnecting.store(false, Ordering::SeqCst);
+                                return;
+                            }
                             match connect_chain(&st, &t2).await {
                                 Ok(()) => { t2.reconnecting.store(false, Ordering::SeqCst); return; }
                                 Err(e) => set_health(&st, &t2, Health::Reconnecting(n, e.message)),

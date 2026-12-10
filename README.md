@@ -1,10 +1,10 @@
 # okRemote
 
-A desktop connection manager for SSH, RDP, VNC, web and external-tool sessions. Hosts live in an encrypted vault file, organised in folders that pass down credentials and settings. Runs on macOS, Windows and Linux. No telemetry.
+A desktop connection manager for SSH, RDP, VNC, web and external-tool sessions. Hosts live in a vault file, organised in folders that pass down credentials and settings. Credentials are encrypted; host names, notes, options, folder names, trusted host keys and the audit log are stored in plain text, so treat the file as sensitive. Runs on macOS, Windows and Linux. No telemetry.
 
 ## Features
 
-- **Encrypted vault**: one `.okvault` file (Argon2id + XChaCha20-Poly1305), with backups and an audit log
+- **Vault file**: one `.okvault` file; credentials are encrypted with Argon2id + XChaCha20-Poly1305; backups and an audit log
 - **SSH terminal** with key, agent, password and keyboard-interactive login
 - **Built-in RDP client**; VNC, web and custom tools open through your installed clients
 - **Jump chains and port forwards** (local, SOCKS5, remote)

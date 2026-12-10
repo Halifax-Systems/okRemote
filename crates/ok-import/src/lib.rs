@@ -237,25 +237,45 @@ pub fn parse_json(text: &str) -> Result<Parsed, String> {
         if c.folder_id.as_ref().is_some_and(|x| !ids.contains(x)) { c.folder_id = None; }
     }
     p.connections = conns;
-    p.tunnels = serde_json::from_value(v.get("tunnels").cloned().unwrap_or(json!([]))).unwrap_or_default();
+    p.tunnels = match v.get("tunnels").cloned() {
+        None | Some(Value::Null) => vec![],
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("tunnels: {e}"))?,
+    };
     for t in &mut p.tunnels { t.version = 0; }
+    fresh_ids(&mut p);
+    let program = |o: &Options| PROGRAM_OPTIONS.iter().find(|k| o.contains_key(**k)).copied();
+    let warnings: Vec<(String, String)> = p.connections.iter().filter_map(|c| program(&c.options).map(|k| (c.name.clone(), format!("runs a program on this computer ({k}); you will be asked to approve it the first time"))))
+        .chain(p.folders.iter().filter_map(|f| program(&f.defaults).map(|k| (f.name.clone(), format!("folder default runs a program on this computer ({k}); you will be asked to approve it the first time")))))
+        .collect();
+    for (item, m) in warnings { p.warn(&item, m); }
     Ok(p)
 }
 
-// ------------------------------------------------------------------ PuTTY
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
-        }
-        out.push(b[i]);
-        i += 1;
+/// Gives every imported record a new id so the same file can be imported again, including into the workspace it came from.
+fn fresh_ids(p: &mut Parsed) {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut remap = |id: &mut String| { let n = map.entry(id.clone()).or_insert_with(new_id).clone(); *id = n; };
+    for f in &mut p.folders { remap(&mut f.id); }
+    for c in &mut p.connections { remap(&mut c.id); }
+    for t in &mut p.tunnels { remap(&mut t.id); }
+    let get = |id: &str| map.get(id).cloned();
+    for f in &mut p.folders { f.parent_id = f.parent_id.as_deref().and_then(get); }
+    for c in &mut p.connections {
+        c.folder_id = c.folder_id.as_deref().and_then(get);
+        fix_profile(&mut c.options, &get);
     }
-    String::from_utf8_lossy(&out).into_owned()
+    for f in &mut p.folders { fix_profile(&mut f.defaults, &get); }
+    for t in &mut p.tunnels { t.chain = t.chain.iter().filter_map(|h| get(h)).collect(); }
 }
+
+/// Points `tunnel_profile` at the re-numbered profile; keeps the "none" switch; drops references to profiles not in the file.
+fn fix_profile(o: &mut Options, get: &impl Fn(&str) -> Option<String>) {
+    let Some(Value::String(t)) = o.get("tunnel_profile").cloned() else { return };
+    if t.is_empty() || t == "none" { return; }
+    match get(&t) { Some(n) => { o.insert("tunnel_profile".into(), json!(n)); } None => { o.remove("tunnel_profile"); } }
+}
+
+// ------------------------------------------------------------------ PuTTY
 
 /// Sessions are (encoded name, settings). Pure so it can be tested without a registry or home folder.
 pub fn parse_putty(sessions: Vec<(String, HashMap<String, String>)>) -> Parsed {
@@ -416,11 +436,40 @@ mod tests {
             {"id":"b","parent_id":"a","name":"B","version":4},{"id":"a","parent_id":"zz","name":"A","version":2}],
             "connections":[{"id":"c","folder_id":"nope","name":"c","protocol":"ssh","host":"h","version":3,"has_secret":true}]});
         let p = parse_json(&doc.to_string()).unwrap();
-        assert_eq!(p.folders[0].id, "a");
-        assert!(p.folders.iter().all(|f| f.version == 0));
+        assert_eq!(p.folders[0].name, "A");
+        assert_eq!(p.folders[1].parent_id.as_deref(), Some(p.folders[0].id.as_str()));
+        assert!(p.folders.iter().all(|f| f.version == 0 && f.id != "a" && f.id != "b"));
         assert_eq!(p.connections[0].folder_id, None);
+        assert_ne!(p.connections[0].id, "c");
         assert!(!p.connections[0].has_secret);
         assert!(parse_json("{}").is_err());
+    }
+
+    #[test]
+    fn json_ids_are_fresh_and_references_follow() {
+        let doc = json!({"format":"okremote-export","version":1,
+            "folders":[{"id":"f","parent_id":null,"name":"F","defaults":{"tunnel_profile":"none"}}],
+            "connections":[
+                {"id":"j","folder_id":"f","name":"jump","protocol":"ssh","host":"j"},
+                {"id":"c","folder_id":"f","name":"app","protocol":"ssh","host":"h","options":{"tunnel_profile":"t"}},
+                {"id":"x","folder_id":null,"name":"tool","protocol":"external","host":"","options":{"ext_command":"calc","tunnel_profile":"gone"}}],
+            "tunnels":[{"id":"t","name":"T","chain":["j","missing"]}]});
+        let a = parse_json(&doc.to_string()).unwrap();
+        let b = parse_json(&doc.to_string()).unwrap();
+        assert_ne!(a.connections[0].id, b.connections[0].id);
+        let jump = &a.connections[0];
+        assert_eq!(jump.folder_id.as_deref(), Some(a.folders[0].id.as_str()));
+        assert_eq!(a.tunnels[0].chain, vec![jump.id.clone()]);
+        assert_eq!(a.connections[1].options["tunnel_profile"], a.tunnels[0].id.as_str());
+        assert!(!a.connections[2].options.contains_key("tunnel_profile"));
+        assert_eq!(a.folders[0].defaults["tunnel_profile"], "none");
+        assert!(a.report.iter().any(|r| r.item == "tool" && r.message.contains("ext_command")));
+    }
+
+    #[test]
+    fn putty_name_with_multibyte_after_percent() {
+        let p = parse_putty(vec![("%a\u{e9}".into(), [("HostName".to_string(), "h".to_string())].into_iter().collect())]);
+        assert_eq!(p.connections[0].name, "%a\u{e9}");
     }
 
     #[test]
