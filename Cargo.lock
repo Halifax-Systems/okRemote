@@ -3929,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "ok-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -3943,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "ok-import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
  "dirs 5.0.1",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "ok-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "ok-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "okremote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
