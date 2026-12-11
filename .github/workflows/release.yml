@@ -38,8 +38,16 @@ jobs:
           cache-dependency-path: app/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+        if: matrix.platform != 'macos'
+
+      # build-macos.sh drops /opt/homebrew from PATH, which hides the runner's Homebrew rustup,
+      # so macOS gets its own rustup in ~/.cargo.
+      - name: Install Rust outside Homebrew
+        if: matrix.platform == 'macos'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path \
+            --default-toolchain stable --target aarch64-apple-darwin --target x86_64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@v2
 
