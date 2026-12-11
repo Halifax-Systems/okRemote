@@ -1,0 +1,122 @@
+name: Release builds
+
+# Builds every platform and attaches the files to a draft GitHub release.
+# Runs on a push to a release/v* branch, or by hand. Nothing is published:
+# the release stays a draft until someone publishes it on GitHub.
+on:
+  push:
+    branches: ["release/v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read version
+        shell: bash
+        run: echo "VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")" >> "$GITHUB_ENV"
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+
+      - name: Build Linux
+        if: matrix.platform == 'linux'
+        run: |
+          scripts/build-linux.sh
+          b=target/release/bundle
+          mkdir -p out
+          cp $b/appimage/*.AppImage "out/okRemote-$VERSION-linux-amd64.AppImage"
+          cp $b/deb/*.deb "out/okRemote-$VERSION-linux-amd64.deb"
+          cp $b/rpm/*.rpm "out/okRemote-$VERSION-linux-x86_64.rpm"
+
+      - name: Build macOS
+        if: matrix.platform == 'macos'
+        run: |
+          scripts/build-macos.sh
+          mkdir -p out
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg "out/okRemote-$VERSION-macos-universal.dmg"
+
+      - name: Build Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\build-windows.ps1"
+          Set-Location $env:GITHUB_WORKSPACE
+          New-Item -ItemType Directory -Force out | Out-Null
+          $src = "dist\$env:VERSION\windows"
+          Copy-Item (Get-Item "$src\*.msi") "out\okRemote-$env:VERSION-windows-x64.msi"
+          Copy-Item (Get-Item "$src\*-setup.exe") "out\okRemote-$env:VERSION-windows-x64-setup.exe"
+          Copy-Item "$src\okRemote-portable.zip" "out\okRemote-$env:VERSION-windows-x64-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okRemote-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Create or update the draft release
+        run: |
+          VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          TAG="v$VERSION"
+          NOTES=".github/release-notes/$TAG.md"
+          ls -l out
+          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$state" = "false" ]; then
+            echo "::error::$TAG is already published; not changing it"; exit 1
+          elif [ "$state" = "none" ]; then
+            gh release create "$TAG" --draft --prerelease --title "$TAG" \
+              --target "$GITHUB_SHA" --notes-file "$NOTES" out/*
+          else
+            gh release edit "$TAG" --target "$GITHUB_SHA" --notes-file "$NOTES"
+            gh release upload "$TAG" out/* --clobber
+          fi
