@@ -148,6 +148,32 @@ export async function openVaultFromPath(path: string) {
   } catch (e) { toast(`Could not open ${path}: ${errText(e)}`, 'error', 8000); }
 }
 
+/** Writes a workspace's connections to a CSV file, after warning that passwords are saved as plain text. */
+export async function exportCsv(ws: string) {
+  const r = await confirmDialog({
+    title: 'Export connections to CSV',
+    body: 'The file is NOT encrypted. Anyone who can read it sees your host names and notes, and with the option below, your passwords in plain text.\n\nProtect it like a password: save it somewhere private, never email or commit it, and delete it when you are done. Private keys are never exported.',
+    ok: 'Choose file…', danger: true, checkbox: 'Include passwords (saved as plain text)',
+  });
+  if (!r.ok) return;
+  const p = await pickSavePath('okremote-connections.csv', 'CSV', 'csv');
+  if (!p) return;
+  try {
+    const n = await call<number>('export_csv', { ws, path: p, includePasswords: r.checked });
+    toast(`Exported ${n} connection${n === 1 ? '' : 's'}${r.checked ? ' with plaintext passwords. Delete the file when you are done.' : ''}`, r.checked ? 'info' : 'success', r.checked ? 12000 : 5000);
+  } catch (e) { toastError(e); }
+}
+
+/** The workspace to export when the command comes from the app menu or palette: the focused item's, else the first unlocked one. */
+export function exportCsvActive() {
+  const st = getState();
+  const unlocked = st.wsOrder.filter((id) => st.workspaces[id] && !st.workspaces[id].info.locked);
+  const focused = st.focus?.split(':')[0];
+  const ws = focused && unlocked.includes(focused) ? focused : unlocked[0];
+  if (!ws) { toast('Unlock a workspace first', 'error'); return; }
+  void exportCsv(ws);
+}
+
 export async function pickSavePath(defaultPath: string, name: string, ext: string) {
   const p = await pickSave({ defaultPath, filters: [{ name, extensions: [ext] }] });
   return p ?? null;

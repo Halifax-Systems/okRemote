@@ -1,0 +1,14 @@
+[package]
+name = "ok-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ok-store = { path = "../ok-store" }
+rpassword = "7"
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+ok-model = { path = "../ok-model" }
+csv = "1"

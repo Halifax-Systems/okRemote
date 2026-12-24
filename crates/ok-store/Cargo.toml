@@ -13,6 +13,7 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 base64 = "0.22"
+csv = "1"
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -12,6 +12,7 @@ ok-model = { path = "../../crates/ok-model" }
 ok-crypto = { path = "../../crates/ok-crypto" }
 ok-store = { path = "../../crates/ok-store" }
 ok-import = { path = "../../crates/ok-import" }
+ok-cli = { path = "../../crates/ok-cli" }
 tauri = { version = "2", features = ["macos-proxy"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
@@ -26,6 +27,7 @@ russh = "0.65"
 base64 = "0.22"
 sha2 = "0.10"
 dirs = "5"
+zeroize.workspace = true
 async-trait = "0.1"
 ironrdp-connector = "0.12"
 ironrdp-core = "0.3"

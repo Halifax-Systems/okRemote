@@ -458,6 +458,23 @@ pub async fn audit_export_csv(st: S<'_>, ws: String, path: String) -> CmdResult<
 
 // ------------------------------------------------------------------ import / export
 
+/// Writes every connection to a CSV file. With `include_passwords` the file holds PLAINTEXT passwords; the interface warns first.
+#[tauri::command]
+pub async fn export_csv(st: S<'_>, ws: String, path: String, include_passwords: bool) -> CmdResult<usize> {
+    use zeroize::Zeroize;
+    let mut buf: Vec<u8> = Vec::new();
+    let n = st.with_vault(&ws, |v| v.export_csv(&mut buf, include_passwords));
+    let written = n.map(|n| write_atomic(Path::new(&path), &buf).map(|_| n));
+    buf.zeroize();
+    Ok(written??)
+}
+
+/// Full integrity check of an open workspace (database structure, and every sealed secret when unlocked).
+#[tauri::command]
+pub async fn ws_verify(st: S<'_>, id: String) -> CmdResult<ok_store::VerifyReport> {
+    st.with_vault(&id, |v| v.verify())
+}
+
 #[tauri::command]
 pub async fn import_preview(st: S<'_>, kind: String, path: Option<String>, _password: Option<String>) -> CmdResult<Value> {
     let read = |p: &Option<String>| -> CmdResult<String> {

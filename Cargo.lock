@@ -3928,6 +3928,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok-cli"
+version = "0.2.0"
+dependencies = [
+ "csv",
+ "ok-model",
+ "ok-store",
+ "rpassword",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "ok-crypto"
 version = "0.2.0"
 dependencies = [
@@ -3972,6 +3984,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "csv",
  "ok-crypto",
  "ok-model",
  "rusqlite",
@@ -4003,6 +4016,7 @@ dependencies = [
  "ironrdp-tls",
  "ironrdp-tokio",
  "keyring",
+ "ok-cli",
  "ok-crypto",
  "ok-import",
  "ok-model",
@@ -4022,6 +4036,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4806,7 +4821,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5112,6 +5127,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsa"
 version = "0.10.0-rc.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5128,6 +5154,16 @@ dependencies = [
  "signature",
  "spki 0.8.1",
  "zeroize",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5331,7 +5367,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

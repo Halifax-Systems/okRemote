@@ -5,11 +5,19 @@ use ok_model::*;
 use rusqlite::{params, Connection as Db, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 pub const APPLICATION_ID: i64 = 0x4F4B524D;
 pub const SCHEMA_VERSION: i64 = 1;
+/// Shortest passphrase accepted when a vault is created or its passphrase is changed.
+pub const MIN_PASSPHRASE_CHARS: usize = 8;
+/// Every SQLite file starts with these 16 bytes; a file without them is not a vault at all.
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// Applied to every connection. `synchronous=FULL` syncs the journal on each commit, so an acknowledged save survives power loss;
+/// `secure_delete` overwrites deleted rows; `trusted_schema=OFF` and `cell_size_check` make SQLite distrust a hostile or damaged file.
+const PRAGMAS: &str = "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON; PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -17,6 +25,7 @@ pub enum StoreError {
     #[error("the workspace is open read-only")] ReadOnly,
     #[error("wrong passphrase")] WrongPassphrase,
     #[error("not an okRemote vault file")] NotAVault,
+    #[error("the vault file is damaged ({0}); restore it from a backup")] Corrupt(String),
     #[error("this vault was written by a newer version of okRemote")] TooNew,
     #[error("not found")] NotFound,
     #[error("{0}")] Invalid(String),
@@ -65,6 +74,62 @@ impl UnlockMaterial {
         Ok(key?)
     }
 }
+
+fn check_passphrase(p: &str) -> Result<()> {
+    if p.chars().count() < MIN_PASSPHRASE_CHARS {
+        return Err(StoreError::Invalid(format!("the passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")));
+    }
+    Ok(())
+}
+
+/// Vault files hold plaintext host names and notes, so on Unix keep them private to the owner.
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)); }
+    #[cfg(not(unix))]
+    { let _ = path; }
+}
+
+/// SQLite's full `integrity_check` on a closed file, opened read-only.
+fn check_file_integrity(path: &Path) -> Result<()> {
+    let db = Db::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    let problems = integrity_problems(&db)?;
+    if problems.is_empty() { Ok(()) } else { Err(StoreError::Corrupt(problems.join("; "))) }
+}
+
+fn integrity_problems(db: &Db) -> Result<Vec<String>> {
+    let mut out = vec![];
+    let mut st = db.prepare("PRAGMA integrity_check(20)").map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    for row in st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| StoreError::Corrupt(e.to_string()))? {
+        let line = row.map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if line != "ok" { out.push(line); }
+    }
+    let mut st = db.prepare("PRAGMA foreign_key_check").map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    let n = st.query_map([], |_| Ok(())).map_err(|e| StoreError::Corrupt(e.to_string()))?.count();
+    if n > 0 { out.push(format!("{n} rows point at a folder that does not exist")); }
+    Ok(out)
+}
+
+/// Result of [`Vault::verify`].
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    /// Problems found by SQLite's integrity check, or an empty list.
+    pub database_problems: Vec<String>,
+    /// Whether the stored key and canary decrypt (false when locked, see `secrets_checked`).
+    pub key_ok: bool,
+    /// Number of sealed secrets that were decrypted and authenticated.
+    pub secrets_checked: usize,
+    /// Records whose sealed secret failed authentication or was not valid JSON.
+    pub secret_failures: Vec<String>,
+    /// False when the vault was locked, so secrets could not be checked.
+    pub secrets_verified: bool,
+}
+impl VerifyReport {
+    pub fn is_ok(&self) -> bool { self.database_problems.is_empty() && self.secret_failures.is_empty() && (!self.secrets_verified || self.key_ok) }
+}
+
+/// Columns of the CSV written by [`Vault::export_csv`]. The names match what the CSV importer reads, so an export can be imported again.
+pub const CSV_COLUMNS: [&str; 10] = ["name", "host", "port", "protocol", "username", "password", "domain", "folder", "tags", "notes"];
 
 const SCHEMA: &str = "
 CREATE TABLE workspace (id TEXT PRIMARY KEY, name TEXT NOT NULL, schema_version INTEGER NOT NULL, kdf_params TEXT NOT NULL, wrapped_key TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -123,7 +188,7 @@ pub fn os_actor() -> String {
 impl Vault {
     pub fn create(path: &Path, name: &str, passphrase: &str) -> Result<Vault> {
         if path.exists() { return Err(StoreError::Invalid("a file already exists at that path".into())); }
-        if passphrase.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
+        check_passphrase(passphrase)?;
         if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
         let r = Self::create_new(path, name, passphrase);
         if r.is_err() {
@@ -141,13 +206,14 @@ impl Vault {
         let wrapped = seal(&kek, vault_key.as_bytes(), &aad(&id, "wrapped_key"));
         let canary = seal(&vault_key, CANARY_PLAINTEXT, &aad(&id, "canary"));
         let mut db = Db::open(path)?;
-        db.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;"))?;
+        db.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION}; PRAGMA journal_mode = WAL; {PRAGMAS}"))?;
         let tx = db.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute("INSERT INTO workspace VALUES (?,?,?,?,?,?)",
             params![id, name, SCHEMA_VERSION, serde_json::to_string(&params)?, wrapped, now()])?;
         tx.execute("INSERT INTO settings VALUES ('canary', ?)", params![canary])?;
         tx.commit()?;
+        restrict_permissions(path);
         let v = Vault { db, path: path.into(), id, name: name.into(), key: Some(vault_key), read_only: false, actor: os_actor() };
         v.db.busy_timeout(std::time::Duration::from_secs(5))?;
         v.audit("workspace.create", &v.id.clone(), json!({"name": name}))?;
@@ -157,11 +223,18 @@ impl Vault {
     /// Opens a vault file locked, or unlocked when `cached_key` passes the canary check.
     pub fn open(path: &Path, cached_key: Option<Key>) -> Result<Vault> {
         if !path.is_file() { return Err(StoreError::Storage(format!("{} was not found", path.display()))); }
+        // A file that does not start with the SQLite header is not a vault; one that does, but cannot be read below, is a damaged vault.
+        let mut head = [0u8; 16];
+        let got = std::fs::File::open(path)?.read(&mut head)?;
+        if got < 16 || &head != SQLITE_MAGIC { return Err(StoreError::NotAVault); }
         // Without SQLITE_OPEN_CREATE, so a wrong path never leaves an empty database behind.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let db = Db::open_with_flags(path, flags).map_err(|_| StoreError::NotAVault)?;
-        let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0)).map_err(|_| StoreError::NotAVault)?;
+        let db = Db::open_with_flags(path, flags).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0)).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         if app != APPLICATION_ID { return Err(StoreError::NotAVault); }
+        // Cheap page-level check on every open: refuse to work on a damaged file instead of writing more into it.
+        let quick: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if quick != "ok" { return Err(StoreError::Corrupt(quick)); }
         let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let read_only = ver > SCHEMA_VERSION;
         if ver < SCHEMA_VERSION {
@@ -170,9 +243,10 @@ impl Vault {
             // VACUUM INTO includes pages still in the WAL file, which a plain file copy would miss.
             let dest = path.with_file_name(format!("{stem}.pre-migration-{stamp}.okvault"));
             db.execute("VACUUM INTO ?", params![dest.to_string_lossy()])?;
+            restrict_permissions(&dest);
             db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
-        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+        db.execute_batch(PRAGMAS)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let (id, name): (String, String) = db.query_row("SELECT id, name FROM workspace", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|_| StoreError::NotAVault)?;
@@ -221,7 +295,7 @@ impl Vault {
 
     pub fn change_passphrase(&mut self, old: &str, new: &str) -> Result<()> {
         self.writable()?;
-        if new.is_empty() { return Err(StoreError::Invalid("a passphrase is required".into())); }
+        check_passphrase(new)?;
         let (kdf, wrapped): (String, String) = self.db.query_row("SELECT kdf_params, wrapped_key FROM workspace", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let params: KdfParams = serde_json::from_str(&kdf)?;
         let kek = derive_kek(old, &params).map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -229,8 +303,16 @@ impl Vault {
         let np = ok_crypto::calibrate();
         let nk = derive_kek(new, &np).map_err(|e| StoreError::Storage(e.to_string()))?;
         let rewrapped = seal(&nk, self.key()?.as_bytes(), &aad(&self.id, "wrapped_key"));
-        self.db.execute("UPDATE workspace SET kdf_params=?, wrapped_key=?", params![serde_json::to_string(&np)?, rewrapped])?;
-        self.audit("workspace.passphrase", &self.id.clone(), json!({}))
+        // Prove the new passphrase works before committing: re-derive from the stored parameters and unwrap. A failure rolls back and leaves the old passphrase in force.
+        let id = self.id.clone();
+        let vault_key = self.key()?.clone();
+        self.atomic(|v| {
+            v.db.execute("UPDATE workspace SET kdf_params=?, wrapped_key=?", params![serde_json::to_string(&np)?, rewrapped])?;
+            let m = v.unlock_material()?;
+            let check = m.derive(new).map_err(|_| StoreError::Storage("the new passphrase could not be verified; nothing was changed".into()))?;
+            if check.as_bytes() != vault_key.as_bytes() { return Err(StoreError::Storage("the new passphrase could not be verified; nothing was changed".into())); }
+            v.audit("workspace.passphrase", &id, json!({}))
+        })
     }
 
     pub fn rename(&mut self, name: &str) -> Result<()> {
@@ -533,12 +615,64 @@ impl Vault {
         self.audit("hostkey.remove", &format!("{host}:{port}"), json!({"key_type": key_type}))
     }
 
+    // ------------------------------------------------------------ verify and export
+
+    /// Checks the file end to end: SQLite's integrity check, then (when unlocked) that the canary and every sealed secret decrypt and authenticate.
+    pub fn verify(&self) -> Result<VerifyReport> {
+        let database_problems = integrity_problems(&self.db)?;
+        let mut r = VerifyReport { database_problems, key_ok: false, secrets_checked: 0, secret_failures: vec![], secrets_verified: false };
+        let Some(key) = self.key.as_ref() else { return Ok(r) };
+        r.secrets_verified = true;
+        r.key_ok = self.check_canary(key);
+        for (table, label) in [("folders", "folder"), ("connections", "connection")] {
+            let mut st = self.db.prepare(&format!("SELECT id, name, secret_blob FROM {table} WHERE secret_blob IS NOT NULL"))?;
+            let rows: Vec<(String, String, String)> = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
+            for (id, name, blob) in rows {
+                r.secrets_checked += 1;
+                let good = open(key, &blob, &aad(&id, "secret")).ok().and_then(|b| serde_json::from_slice::<Secret>(&b).ok()).is_some();
+                if !good { r.secret_failures.push(format!("{label} '{name}' ({id})")); }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Writes every connection as one CSV row and returns how many were written. Folder credentials are folded into the rows they apply to, since a flat file cannot express inheritance.
+    /// With `include_passwords` the file holds PLAINTEXT passwords. Private keys and key passphrases are never exported.
+    pub fn export_csv<W: std::io::Write>(&self, out: W, include_passwords: bool) -> Result<usize> {
+        self.key()?;
+        let snap = self.snapshot()?;
+        let mut conns: Vec<&Connection> = snap.connections.iter().collect();
+        conns.sort_by_cached_key(|c| (snap.folder_path(c.folder_id.as_deref()).to_lowercase(), c.sort, c.name.to_lowercase()));
+        let mut w = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(out);
+        w.write_record(CSV_COLUMNS).map_err(|e| StoreError::Storage(e.to_string()))?;
+        for c in &conns {
+            let s = self.secret_effective(&snap, &c.id)?;
+            let rec = [
+                c.name.clone(), c.host.clone(), c.effective_port().to_string(), c.protocol.as_str().to_string(),
+                s.username.clone().unwrap_or_default(),
+                if include_passwords { s.password.clone().unwrap_or_default() } else { String::new() },
+                s.domain.clone().unwrap_or_default(),
+                snap.folder_path(c.folder_id.as_deref()), c.tags.join(";"), c.notes.clone(),
+            ];
+            w.write_record(&rec).map_err(|e| StoreError::Storage(e.to_string()))?;
+        }
+        w.flush()?;
+        self.audit("export.csv", &self.id.clone(), json!({"connections": conns.len(), "passwords": include_passwords}))?;
+        Ok(conns.len())
+    }
+
     // ------------------------------------------------------------ backup
 
     /// VACUUM INTO a new file; safe while open.
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
         if let Some(p) = dest.parent() { std::fs::create_dir_all(p)?; }
         self.db.execute("VACUUM INTO ?", params![dest.to_string_lossy()])?;
+        restrict_permissions(dest);
+        // A backup nobody has checked is only a hope: reopen it and run SQLite's full integrity check before calling it a backup.
+        if let Err(e) = check_file_integrity(dest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -710,4 +844,172 @@ mod tests {
         v.unlock_with_key(k).unwrap();
         assert!(!v.is_locked());
     }
+
+    fn new_conn(v: &Vault, folder: Option<&str>, name: &str, host: &str) -> Connection {
+        v.conn_save(Connection { id: new_id(), folder_id: folder.map(String::from), name: name.into(), protocol: Protocol::Ssh, host: host.into(), port: None, options: Default::default(), tags: vec!["a".into(), "b".into()], notes: "line1\nsays \"hi\", ok".into(), icon: None, has_secret: false, sort: 0, version: 0 }).unwrap()
+    }
+
+    #[test]
+    fn passphrase_minimum_and_change_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(Vault::create(&d.path().join("s.okvault"), "T", "short"), Err(StoreError::Invalid(_))));
+        assert!(!d.path().join("s.okvault").exists());
+        let mut v = fast_vault(d.path());
+        assert!(matches!(v.change_passphrase("correct horse", "1234567"), Err(StoreError::Invalid(_))));
+        assert!(matches!(v.change_passphrase("wrong one", "a new passphrase"), Err(StoreError::WrongPassphrase)));
+        v.change_passphrase("correct horse", "a new passphrase").unwrap();
+        drop(v);
+        let mut v = Vault::open(&d.path().join("t.okvault"), None).unwrap();
+        assert!(matches!(v.unlock("correct horse"), Err(StoreError::WrongPassphrase)));
+        v.unlock("a new passphrase").unwrap();
+        assert!(v.verify().unwrap().is_ok());
+    }
+
+    #[test]
+    fn tampered_wrapped_key_or_canary_never_unlocks() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("t.okvault");
+        drop(fast_vault(d.path()));
+        let flip = |sql: &str| {
+            let db = Db::open(&path).unwrap();
+            let (col, table, key) = if sql == "wrapped" { ("wrapped_key", "workspace", "") } else { ("value", "settings", "WHERE key='canary'") };
+            let cur: String = db.query_row(&format!("SELECT {col} FROM {table} {key}"), [], |r| r.get(0)).unwrap();
+            // Replace a character in the middle of the base64 text with a different valid one.
+            let mut b: Vec<u8> = cur.into_bytes();
+            let i = b.len() / 2;
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            db.execute(&format!("UPDATE {table} SET {col}=?1 {key}"), params![String::from_utf8(b).unwrap()]).unwrap();
+        };
+        flip("wrapped");
+        let mut v = Vault::open(&path, None).unwrap();
+        assert!(matches!(v.unlock("correct horse"), Err(StoreError::WrongPassphrase)));
+        drop(v);
+        // Fresh vault: tamper only with the canary. The key unwraps, but the canary check must still refuse.
+        let d2 = tempfile::tempdir().unwrap();
+        let path2 = d2.path().join("t.okvault");
+        let v = Vault::create(&path2, "T", "correct horse").unwrap();
+        let k = v.export_key().unwrap();
+        drop(v);
+        let db = Db::open(&path2).unwrap();
+        db.execute("UPDATE settings SET value='xc20p:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE key='canary'", []).unwrap();
+        drop(db);
+        let mut v = Vault::open(&path2, None).unwrap();
+        assert!(v.unlock_with_key(Key::from_base64(&k).unwrap()).is_err());
+    }
+
+    #[test]
+    fn verify_detects_a_damaged_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        let c = new_conn(&v, None, "web", "10.0.0.1");
+        v.secret_set("connection", &c.id, Some(Secret::default().with("password", "pw"))).unwrap();
+        let r = v.verify().unwrap();
+        assert!(r.is_ok() && r.key_ok && r.secrets_checked == 1, "{r:?}");
+        let blob: String = v.db.query_row("SELECT secret_blob FROM connections WHERE id=?", params![c.id], |r| r.get(0)).unwrap();
+        let mut b = blob.into_bytes();
+        let i = b.len() - 3;
+        b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+        v.db.execute("UPDATE connections SET secret_blob=? WHERE id=?", params![String::from_utf8(b).unwrap(), c.id]).unwrap();
+        let r = v.verify().unwrap();
+        assert!(!r.is_ok());
+        assert_eq!(r.secret_failures.len(), 1);
+        assert!(r.secret_failures[0].contains("web"));
+        assert!(v.secret_get("connection", &c.id).is_err());
+    }
+
+    #[test]
+    fn locked_vault_verifies_structure_only() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fast_vault(d.path());
+        v.lock();
+        let r = v.verify().unwrap();
+        assert!(r.database_problems.is_empty() && !r.secrets_verified && r.is_ok());
+    }
+
+    #[test]
+    fn damaged_and_foreign_files_are_refused_with_the_right_error() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("t.okvault");
+        drop(fast_vault(d.path()));
+        // Not SQLite at all.
+        let junk = d.path().join("junk.okvault");
+        std::fs::write(&junk, b"this is a text file, not a vault").unwrap();
+        assert!(matches!(Vault::open(&junk, None), Err(StoreError::NotAVault)));
+        std::fs::write(d.path().join("empty.okvault"), b"").unwrap();
+        assert!(matches!(Vault::open(&d.path().join("empty.okvault"), None), Err(StoreError::NotAVault)));
+        // A valid vault with its pages overwritten with garbage after the header.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let n = bytes.len();
+        for b in bytes[4096..n].iter_mut().step_by(7) { *b ^= 0xA5; }
+        let bad = d.path().join("bad.okvault");
+        std::fs::write(&bad, &bytes).unwrap();
+        assert!(matches!(Vault::open(&bad, None), Err(StoreError::Corrupt(_))), "a vault with damaged pages must not open");
+        // Truncated mid-page.
+        let cut = d.path().join("cut.okvault");
+        std::fs::write(&cut, &std::fs::read(&path).unwrap()[..6000]).unwrap();
+        assert!(matches!(Vault::open(&cut, None), Err(StoreError::Corrupt(_))));
+        // A vault of some other application is not a vault.
+        let other = d.path().join("other.db");
+        { let db = Db::open(&other).unwrap(); db.execute_batch("CREATE TABLE x(a); PRAGMA application_id = 12345;").unwrap(); }
+        assert!(matches!(Vault::open(&other, None), Err(StoreError::NotAVault)));
+    }
+
+    #[test]
+    fn backups_are_verified_and_private() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        new_conn(&v, None, "web", "10.0.0.1");
+        let dest = d.path().join("b").join("copy.okvault");
+        v.backup_to(&dest).unwrap();
+        let mut copy = Vault::open(&dest, None).unwrap();
+        copy.unlock("correct horse").unwrap();
+        assert_eq!(copy.snapshot().unwrap().connections.len(), 1);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o077, 0); assert_eq!(std::fs::metadata(d.path().join("t.okvault")).unwrap().permissions().mode() & 0o077, 0); }
+    }
+
+    #[test]
+    fn csv_export_escapes_inherits_and_guards_passwords() {
+        let d = tempfile::tempdir().unwrap();
+        let v = fast_vault(d.path());
+        let f = v.folder_save(Folder { id: new_id(), parent_id: None, name: "Prod".into(), color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 0, version: 0 }).unwrap();
+        let g = v.folder_save(Folder { id: new_id(), parent_id: Some(f.id.clone()), name: "Web".into(), color: None, icon: None, defaults: Default::default(), has_secret: false, sort: 0, version: 0 }).unwrap();
+        v.secret_set("folder", &f.id, Some(Secret::default().with("username", "admin").with("password", "p,\"w\"").with("private_key", "KEYDATA").with("key_passphrase", "KP"))).unwrap();
+        let c = new_conn(&v, Some(&g.id), "w1", "10.0.0.2");
+        new_conn(&v, None, "root-level", "10.0.0.3");
+        v.secret_patch("connection", &c.id, json!({"username": "me"}).as_object().unwrap()).unwrap();
+        let mut buf = vec![];
+        assert_eq!(v.export_csv(&mut buf, true).unwrap(), 2);
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("KEYDATA") && !text.contains("KP\r"), "private keys must never be exported");
+        let mut rdr = csv::Reader::from_reader(text.as_bytes());
+        assert_eq!(rdr.headers().unwrap().iter().collect::<Vec<_>>(), CSV_COLUMNS);
+        let rows: Vec<csv::StringRecord> = rdr.records().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        let w1 = rows.iter().find(|r| &r[0] == "w1").unwrap();
+        assert_eq!((&w1[1], &w1[2], &w1[3], &w1[4], &w1[5], &w1[7], &w1[8]), ("10.0.0.2", "22", "ssh", "me", "p,\"w\"", "Prod/Web", "a;b"));
+        assert_eq!(&w1[9], "line1\nsays \"hi\", ok");
+        let root = rows.iter().find(|r| &r[0] == "root-level").unwrap();
+        assert_eq!((&root[4], &root[5], &root[7]), ("", "", ""));
+        // Without passwords the password column is empty and the secret never appears.
+        let mut buf = vec![];
+        v.export_csv(&mut buf, false).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("w\"\"")); assert!(text.contains("admin") || text.contains("me"));
+        let mut rdr = csv::Reader::from_reader(text.as_bytes());
+        assert!(rdr.records().all(|r| r.unwrap()[5].is_empty()));
+        // The export is audited, without any values.
+        let log = v.audit_list(50).unwrap();
+        let e = log.iter().find(|e| e.action == "export.csv").unwrap();
+        assert!(!e.detail.to_string().contains("p,"));
+    }
+
+    #[test]
+    fn csv_export_needs_an_unlocked_vault() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fast_vault(d.path());
+        v.lock();
+        assert!(matches!(v.export_csv(vec![], true), Err(StoreError::Locked)));
+    }
+
 }

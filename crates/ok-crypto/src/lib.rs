@@ -70,14 +70,22 @@ pub const MAX_M_COST_KIB: u32 = 1024 * 1024;
 pub const MAX_T_COST: u32 = 64;
 pub const MAX_P_COST: u32 = 64;
 
+/// Lower bounds, so a weakened or hand-made vault file is refused instead of silently unlocked with cheap parameters.
+/// 19 MiB / 2 passes is the OWASP minimum for Argon2id; every vault this app creates is far above it (64 MiB, 3+ passes).
+pub const MIN_M_COST_KIB: u32 = 19 * 1024;
+pub const MIN_T_COST: u32 = 2;
+pub const MIN_SALT_BYTES: usize = 16;
+
 pub fn derive_kek(passphrase: &str, p: &KdfParams) -> Result<Key, CryptoError> {
     if p.alg != "argon2id" {
         return Err(CryptoError::Kdf(p.alg.clone()));
     }
-    if p.m_cost > MAX_M_COST_KIB || p.t_cost > MAX_T_COST || p.p_cost > MAX_P_COST {
+    if p.m_cost > MAX_M_COST_KIB || p.t_cost > MAX_T_COST || p.p_cost > MAX_P_COST
+        || p.m_cost < MIN_M_COST_KIB || p.t_cost < MIN_T_COST || p.p_cost < 1 {
         return Err(CryptoError::Kdf(format!("parameters out of range (m={} KiB, t={}, p={})", p.m_cost, p.t_cost, p.p_cost)));
     }
     let salt = B64.decode(&p.salt).map_err(|e| CryptoError::Format(e.to_string()))?;
+    if salt.len() < MIN_SALT_BYTES { return Err(CryptoError::Kdf("salt is too short".into())); }
     let params = Params::new(p.m_cost, p.t_cost, p.p_cost, Some(32)).map_err(|e| CryptoError::Kdf(e.to_string()))?;
     let mut out = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
@@ -160,8 +168,8 @@ mod tests {
 
     #[test]
     fn kdf_deterministic_and_rejects_other_alg() {
-        let mut p = KdfParams::new(1);
-        p.m_cost = 1024;
+        let mut p = KdfParams::new(MIN_T_COST);
+        p.m_cost = MIN_M_COST_KIB;
         let a = derive_kek("pw", &p).unwrap();
         let b = derive_kek("pw", &p).unwrap();
         assert_eq!(a.as_bytes(), b.as_bytes());
@@ -175,7 +183,44 @@ mod tests {
         p.m_cost = MAX_M_COST_KIB + 1;
         assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
         let mut p = KdfParams::new(MAX_T_COST + 1);
-        p.m_cost = 1024;
+        p.m_cost = MIN_M_COST_KIB;
         assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+    }
+
+    #[test]
+    fn kdf_rejects_weak_params_and_short_salt() {
+        let ok = || { let mut p = KdfParams::new(MIN_T_COST); p.m_cost = MIN_M_COST_KIB; p };
+        assert!(derive_kek("pw", &ok()).is_ok());
+        let mut p = ok(); p.m_cost = MIN_M_COST_KIB - 1;
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+        let mut p = ok(); p.t_cost = 1;
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+        let mut p = ok(); p.p_cost = 0;
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+        let mut p = ok(); p.salt = B64.encode([7u8; 8]);
+        assert!(matches!(derive_kek("pw", &p), Err(CryptoError::Kdf(_))));
+    }
+
+    #[test]
+    fn tampering_with_any_byte_of_a_sealed_value_is_detected() {
+        let k = Key::random();
+        let a = aad("id", "secret");
+        let sealed = seal(&k, b"top secret", &a);
+        let blob = B64.decode(sealed.strip_prefix(SEAL_PREFIX).unwrap()).unwrap();
+        for i in 0..blob.len() {
+            let mut bad = blob.clone();
+            bad[i] ^= 0x01;
+            let s = format!("{SEAL_PREFIX}{}", B64.encode(bad));
+            assert!(matches!(open(&k, &s, &a), Err(CryptoError::Auth)), "flip at byte {i} was not detected");
+        }
+        let other = Key::random();
+        assert!(matches!(open(&other, &sealed, &a), Err(CryptoError::Auth)));
+    }
+
+    #[test]
+    fn nonces_are_never_reused() {
+        let k = Key::random();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 { assert!(seen.insert(seal(&k, b"x", b"a")), "two sealed values were identical"); }
     }
 }

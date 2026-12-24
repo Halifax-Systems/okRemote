@@ -35,6 +35,8 @@ fn startup_paths() -> Vec<String> {
 }
 
 fn main() {
+    // `okremote export-csv`, `okremote verify` and `--help` run headless and never open a window.
+    if let Some(code) = ok_cli::run(&std::env::args().skip(1).collect::<Vec<_>>()) { std::process::exit(code); }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -71,7 +73,7 @@ fn main() {
             commands::folder_duplicate, commands::conn_duplicate, commands::items_move, commands::conns_set_option,
             commands::secret_get, commands::secret_set, commands::secret_patch, commands::secret_summary, commands::secret_copy,
             commands::tunnel_save, commands::tunnel_delete, commands::profile_save, commands::profile_delete,
-            commands::hostkeys_list, commands::hostkey_delete, commands::audit_list, commands::audit_export_csv,
+            commands::export_csv, commands::ws_verify, commands::hostkeys_list, commands::hostkey_delete, commands::audit_list, commands::audit_export_csv,
             commands::import_preview, commands::import_commit, commands::export_json,
             commands::session_open, commands::session_write, commands::session_resize, commands::session_close,
             commands::sessions_list, commands::launch_external,
