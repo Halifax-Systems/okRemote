@@ -164,6 +164,8 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
+    // The mode below only applies to a new file, so a leftover from an interrupted save must not be reused.
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -247,6 +249,10 @@ mod tests {
         let pf = d.path().join("pass.txt");
         std::fs::write(&pf, "correct horse\n").unwrap();
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&pf, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+        // A leftover temporary file with open permissions must not make the export readable by others.
+        let stale = d.path().join("out.csv.tmp");
+        std::fs::write(&stale, "").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap(); }
         let args = ["export-csv", v.to_str().unwrap(), "-o", f.to_str().unwrap(), "--passwords", "--passphrase-file", pf.to_str().unwrap()];
         let (code, _, err) = call(&args, &no_env);
         assert_eq!(code, 0, "{err}");

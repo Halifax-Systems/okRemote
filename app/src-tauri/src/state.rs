@@ -224,6 +224,8 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     // Created private to the owner (0600 on Unix): exports may hold plaintext passwords and settings are not for other accounts.
+    // The mode below only applies to a new file, so a leftover from an interrupted save must not be reused.
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
