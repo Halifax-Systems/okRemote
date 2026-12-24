@@ -2,12 +2,15 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\..\app"
 npm ci
+if ($LASTEXITCODE) { throw "npm ci failed ($LASTEXITCODE)" }
 npx tauri build
-$out = "..\dist\0.1.0\windows"
+if ($LASTEXITCODE) { throw "tauri build failed ($LASTEXITCODE)" }
+$version = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).version
+$out = "..\dist\$version\windows"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
-Copy-Item ..\target\release\bundle\msi\*.msi $out
-Copy-Item ..\target\release\bundle\nsis\*.exe $out
+Copy-Item "..\target\release\bundle\msi\okRemote_${version}_*.msi" $out
+Copy-Item "..\target\release\bundle\nsis\okRemote_${version}_*.exe" $out
 $tmp = Join-Path $env:TEMP 'okremote-portable'
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $tmp | Out-Null
