@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ok-model", "crates/ok-crypto", "crates/ok-store", "crates/ok-import", "app/src-tauri"]
+members = ["crates/ok-model", "crates/ok-crypto", "crates/ok-store", "crates/ok-import", "crates/ok-cli", "app/src-tauri"]
 
 [workspace.package]
 version = "0.2.0"

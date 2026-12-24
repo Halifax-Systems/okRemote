@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useStore, setState } from '../store';
 import { call } from '../api';
-import { lockAll, openDialog, openQuick, insertionPoint, loadSnapshot, editItem, toast, toastError, updateSettings, rowKey } from '../actions';
+import { exportCsvActive, lockAll, openDialog, openQuick, insertionPoint, loadSnapshot, editItem, toast, toastError, updateSettings, rowKey } from '../actions';
 import { Icon, hint } from '../ui';
 
 export function TopBar() {
@@ -32,6 +32,7 @@ export function TopBar() {
     setState({ menu: { x: r.left, y: r.bottom + 2, items: [
       { label: 'Open or create a vault…', run: () => openDialog('vaults') },
       { label: 'Import…', run: () => openDialog('import', {}) },
+      { label: 'Export to CSV…', run: () => exportCsvActive() },
       { sep: true },
       { label: 'Tunnels…', run: () => openDialog('tunnels', {}) },
       { label: 'Terminal profiles…', run: () => openDialog('profiles', {}) },

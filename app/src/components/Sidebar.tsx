@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, getState, setState } from '../store';
 import {
   closeWorkspace, copyItems, copySecretField, deleteItems, duplicateItem, editItem, folderPath, inheritedColor, moveItems,
-  newConnection, newFolder, openConnection, openDialog, persistExpanded, rowKey, togglePin, toast,
+  newConnection, newFolder, openConnection, openDialog, persistExpanded, rowKey, togglePin, toast, exportCsv,
 } from '../actions';
 import { Icon, protoColor, hint } from '../ui';
 import type { Conn, Folder, Protocol } from '../types';
@@ -233,6 +233,7 @@ function Tree() {
         { label: 'Terminal profiles…', disabled: locked, run: () => openDialog('profiles', { ws: r.ws }) },
         { label: 'Import into this workspace…', disabled: locked, run: () => openDialog('import', { ws: r.ws }) },
         { label: 'Audit log…', disabled: locked, run: () => openDialog('audit', { ws: r.ws }) },
+        { label: 'Export to CSV…', disabled: locked, run: () => void exportCsv(r.ws) },
         { sep: true },
         { label: 'Close workspace', run: () => void closeWorkspace(r.ws) },
       ];

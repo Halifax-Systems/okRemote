@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, setState } from '../store';
 import {
   bindingFor, closeActiveTab, currentThemeIsDark, folderPath, newConnection, newFolder, openConnection, openDialog, restoreTabs, runAction,
-  splitPane, updateSettings,
+  splitPane, updateSettings, exportCsvActive,
 } from '../actions';
 import { Icon, hint, protoColor } from '../ui';
 
@@ -36,6 +36,7 @@ export function Palette() {
     { icon: 'lock', label: 'Lock workspaces', hint: b('lockAll'), run: after(() => runAction('lockAll')) },
     { icon: 'vault', label: 'Open or create a vault', run: after(() => openDialog('vaults')) },
     { icon: 'importIcon', label: 'Import connections', run: after(() => openDialog('import', {})) },
+    { icon: 'importIcon', label: 'Export connections to CSV', run: after(() => exportCsvActive()) },
     { icon: 'tunnel', label: 'Tunnels', run: after(() => openDialog('tunnels', {})) },
     { icon: 'terminal', label: 'Terminal profiles', run: after(() => openDialog('profiles', {})) },
     { icon: 'key', label: 'Host keys', run: after(() => openDialog('hostkeys', {})) },
