@@ -15,6 +15,3 @@ thiserror.workspace = true
 base64 = "0.22"
 csv = "1"
 zeroize.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
