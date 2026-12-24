@@ -121,7 +121,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 .drawer footer, .modal footer { padding: 10px 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
 .field { display: flex; flex-direction: column; gap: 4px; } .field > label, .field > .lbl { font-size: .85rem; color: var(--text-2); display: flex; gap: 6px; align-items: center; }
 .field .hint { font-size: .8rem; color: var(--text-3); } .inh { color: var(--text-3); font-size: .8rem; }
-.inline { display: flex; gap: 4px; align-items: center; } .inline > input, .inline > select { flex: 1; }
+.inline { display: flex; gap: 4px; align-items: center; } .inline > input, .inline > select { flex: 1; } .inline > button { flex: none; white-space: nowrap; }
 .check { display: flex; gap: 8px; align-items: flex-start; } .check input { margin-top: 3px; }
 .swatches { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; } .sw { width: 22px; height: 22px; border-radius: 4px; padding: 0; border: 2px solid transparent; } .sw[aria-pressed=true] { border-color: var(--text); }
 

@@ -25,6 +25,12 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM5NjQzQUJGNzQ5NkE4MDgKUldRSXFKWjB2enBreVJES01uTTlGNHpqdXlOY1lDWnBNM1FRamJXZVh1OU13N0hVNWZITlRsckYK",
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
     "category": "DeveloperTool",

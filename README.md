@@ -22,6 +22,12 @@ npx tauri dev      # run
 npx tauri build    # installers
 ```
 
+## Updates
+
+Choose **Check for updates** in the app menu. okRemote asks GitHub for the list of releases and, if there is a newer one, offers to install it. Nothing is downloaded until you press **Install**, and only files signed with the project's update key are accepted. okRemote does not check by itself unless you turn on the check at startup in Settings.
+
+The portable Windows version does not replace itself; it opens the release page instead.
+
 ## Command line
 
 The same program also runs two commands without opening a window:

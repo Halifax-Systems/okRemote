@@ -46,7 +46,7 @@ export type PaneNode =
   | { kind: 'leaf'; id: string; tabs: string[]; active: string | null }
   | { kind: 'split'; id: string; dir: 'row' | 'column'; ratio: number; a: PaneNode; b: PaneNode };
 
-export interface UpdateInfo { current: string; latest: string | null; newer: boolean; url: string | null; published_at: string | null; prerelease: boolean }
+export interface UpdateInfo { current: string; latest: string | null; newer: boolean; url: string | null; published_at: string | null; prerelease: boolean; can_install: boolean }
 export interface PromptMsg { id: string; kind: string; [k: string]: any }
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 export interface ApiError { code: string; message: string; detail?: any }

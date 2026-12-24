@@ -805,6 +805,12 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
   return r;
 }
 
+/** Downloads, verifies and installs the newest release. On Windows the app closes before this returns. */
+export async function installUpdate(onProgress: (percent: number | null) => void) {
+  const stop = await listen<number | null>('update_progress', (e) => onProgress(e.payload));
+  try { await call('update_install'); } finally { stop(); }
+}
+
 /** Opens a release page; only links under the project's GitHub releases are allowed. */
 export async function openReleasePage(url: string | null) {
   const safe = url && url.startsWith('https://github.com/Halifax-Systems/okRemote/releases') ? url : 'https://github.com/Halifax-Systems/okRemote/releases';
@@ -841,7 +847,7 @@ export async function boot() {
     if (settings.restore_tabs === 'always') await restoreTabs();
     // Off by default. A failure here stays silent; the About dialog reports errors when checking by hand.
     if (settings.check_updates_on_startup) {
-      void checkForUpdates().then((u) => { if (u.newer) toast(`okRemote ${u.latest} is available. Open About okRemote in the main menu to download it.`, 'info', 12000); }).catch(() => {});
+      void checkForUpdates().then((u) => { if (u.newer) toast(`okRemote ${u.latest} is available. Open About okRemote in the main menu to install it.`, 'info', 12000); }).catch(() => {});
     }
   } catch (e) {
     setState({ firstRun: true });
