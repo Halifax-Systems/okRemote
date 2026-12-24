@@ -22,8 +22,6 @@ npx tauri dev      # run
 npx tauri build    # installers
 ```
 
-Run the tests with `cargo test --workspace`.
-
 ## Command line
 
 The same program also runs two commands without opening a window:

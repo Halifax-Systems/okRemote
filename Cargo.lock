@@ -3931,11 +3931,8 @@ dependencies = [
 name = "ok-cli"
 version = "0.2.0"
 dependencies = [
- "csv",
- "ok-model",
  "ok-store",
  "rpassword",
- "tempfile",
  "zeroize",
 ]
 
@@ -3990,7 +3987,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "uuid",
  "zeroize",
