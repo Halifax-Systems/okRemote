@@ -56,7 +56,10 @@ input[type=checkbox] { accent-color: var(--accent); }
 .quick:focus-within { outline: 2px solid var(--accent); }
 .spacer { flex: 1; }
 .main { flex: 1; display: flex; min-height: 0; position: relative; }
-.sidebar { background: var(--bg-2); display: flex; flex-direction: column; flex: none; min-width: 0; }
+/* Never narrower than the buttons at the bottom; the other parts shrink to fit and do not count towards the minimum. */
+.sidebar { background: var(--bg-2); display: flex; flex-direction: column; flex: none; min-width: min-content; }
+.sidebar > :not(.sidebar-actions) { width: 0; min-width: 100%; }
+.sidebar > .filterbox { min-width: calc(100% - 16px); }
 .handle { width: 4px; cursor: col-resize; background: var(--border); flex: none; }
 .handle:hover { background: var(--accent); }
 .statusbar { display: flex; gap: 16px; padding: 3px 10px; font-size: .82rem; border-top: 1px solid var(--border); background: var(--bg-2); color: var(--text-2); align-items: center; }
@@ -76,7 +79,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 .twisty { width: 14px; flex: none; transition: transform var(--tr); } .twisty.open { transform: rotate(90deg); } .twisty.hidden { visibility: hidden; }
 .row .name { overflow: hidden; text-overflow: ellipsis; } .row .host { margin-left: auto; font-size: .85rem; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
 .cchip { width: 8px; height: 8px; border-radius: 2px; flex: none; }
-.sidebar-actions { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
+.sidebar-actions { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); } .sidebar-actions button { flex: none; white-space: nowrap; }
 .empty-text { padding: 16px; color: var(--text-3); }
 
 .sessions { flex: 1; min-width: 0; display: flex; background: var(--bg); }
