@@ -56,6 +56,16 @@ pub async fn update_check(st: S<'_>) -> CmdResult<crate::update::UpdateInfo> {
     crate::update::check(include_pre).await
 }
 
+/// Downloads and installs the newest release. Only runs when the user presses the button.
+#[tauri::command]
+pub async fn update_install(app: tauri::AppHandle, st: S<'_>) -> CmdResult<()> {
+    let include_pre = st.settings_get().get("update_include_prereleases").and_then(Value::as_bool).unwrap_or(true);
+    crate::update::install(app, include_pre).await
+}
+
+#[tauri::command]
+pub fn app_restart(app: tauri::AppHandle) { app.request_restart(); }
+
 #[tauri::command]
 pub async fn settings_get(st: S<'_>) -> CmdResult<Value> { Ok(st.settings_get()) }
 

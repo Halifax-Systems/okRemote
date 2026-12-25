@@ -44,3 +44,7 @@ smallvec = "1"
 sspi = "0.23"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 semver = "1"
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "zip"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"

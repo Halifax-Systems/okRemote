@@ -41,6 +41,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let dir = config_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -73,7 +74,7 @@ fn main() {
             commands::folder_duplicate, commands::conn_duplicate, commands::items_move, commands::conns_set_option,
             commands::secret_get, commands::secret_set, commands::secret_patch, commands::secret_summary, commands::secret_copy,
             commands::tunnel_save, commands::tunnel_delete, commands::profile_save, commands::profile_delete,
-            commands::export_csv, commands::ws_verify, commands::hostkeys_list, commands::hostkey_delete, commands::audit_list, commands::audit_export_csv,
+            commands::update_install, commands::app_restart, commands::export_csv, commands::ws_verify, commands::hostkeys_list, commands::hostkey_delete, commands::audit_list, commands::audit_export_csv,
             commands::import_preview, commands::import_commit, commands::export_json,
             commands::session_open, commands::session_write, commands::session_resize, commands::session_close,
             commands::sessions_list, commands::launch_external,
