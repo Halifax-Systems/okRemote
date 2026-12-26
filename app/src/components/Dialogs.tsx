@@ -321,7 +321,7 @@ function SettingsDialog() {
             <label className="check"><input type="checkbox" checked={s.confirm_tab_close} onChange={(e) => set({ confirm_tab_close: e.target.checked })} /> Ask before closing a connected tab</label>
             <label className="check"><input type="checkbox" checked={!!s.check_updates_on_startup} onChange={(e) => set({ check_updates_on_startup: e.target.checked })} /> Check for updates when okRemote starts</label>
             <label className="check"><input type="checkbox" checked={s.update_include_prereleases !== false} onChange={(e) => set({ update_include_prereleases: e.target.checked })} /> Include pre-releases when checking for updates</label>
-            <div className="dim small">Update checks ask GitHub for the list of okRemote releases. An update is downloaded and installed only when you press Install.</div>
+            <div className="dim small">Update checks ask GitHub for the list of okRemote releases. An update is downloaded and installed only when you press Update.</div>
           </>)}
           {page === 'Appearance' && (<>
             <Field label="Theme"><select value={s.theme} onChange={(e) => set({ theme: e.target.value as any })}><option value="system">Follow the system</option><option value="light">Light</option><option value="dark">Dark</option></select></Field>
@@ -601,12 +601,12 @@ function AboutDialog({ check: checkNow }: { check: boolean }) {
   const update = useStore((s) => s.update);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [phase, setPhase] = useState<'idle' | 'installing' | 'ready'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'installing' | 'restarting'>('idle');
   const [percent, setPercent] = useState<number | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const install = async () => {
     setPhase('installing'); setPercent(null); setInstallError(null);
-    try { await installUpdate(setPercent); setPhase('ready'); } catch (e) { setInstallError(errText(e)); setPhase('idle'); }
+    try { await installUpdate(setPercent); setPhase('restarting'); await call('app_restart'); } catch (e) { setInstallError(errText(e)); setPhase('idle'); }
   };
   const check = async () => {
     setChecking(true); setError(null); setInstallError(null);
@@ -614,20 +614,19 @@ function AboutDialog({ check: checkNow }: { check: boolean }) {
   };
   useEffect(() => { if (checkNow) void check(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <Modal title="About okRemote" onClose={closeDialog}
-      footer={<><button disabled={checking || phase !== 'idle'} onClick={() => void check()}>{checking ? 'Checking…' : 'Check for updates'}</button><span className="spacer" /><button onClick={closeDialog}>Close</button></>}>
+    <Modal title="About okRemote" onClose={() => { if (phase === 'idle') closeDialog(); }}
+      footer={<><button disabled={checking || phase !== 'idle'} onClick={() => void check()}>{checking ? 'Checking…' : 'Check for updates'}</button><span className="spacer" /><button disabled={phase !== 'idle'} onClick={closeDialog}>Close</button></>}>
       <b>okRemote {info?.version} ({info?.platform})</b>
       {error && <div className="danger-text">Could not check for updates: {error}</div>}
       {!error && update && (update.newer
         ? <div className="inline"><span>Version {update.latest}{update.prerelease ? ' (pre-release)' : ''} is available{update.published_at ? `, released ${update.published_at.slice(0, 10)}` : ''}.</span>
-          {update.can_install && phase === 'idle' && <button className="primary sm" onClick={() => void install()}>Install</button>}
-          {phase === 'installing' && <span className="dim2">{percent === null || percent >= 100 ? 'Installing…' : `Downloading… ${percent}%`}</span>}
-          {phase === 'ready' && <button className="primary sm" onClick={() => void call('app_restart').catch(toastError)}>Restart now</button>}
-          <button className={update.can_install ? 'sm' : 'primary sm'} onClick={() => void openReleasePage(update.url).catch(toastError)}>{update.can_install ? 'Release notes…' : 'Download…'}</button></div>
+          {update.can_install && phase === 'idle' && <button className="primary sm" onClick={() => void install()}>Update</button>}
+          {phase === 'idle' && <button className={update.can_install ? 'sm' : 'primary sm'} onClick={() => void openReleasePage(update.url).catch(toastError)}>{update.can_install ? 'Release notes…' : 'Download…'}</button>}</div>
         : <div className="dim2">{update.latest ? `You have the latest version (${update.latest}).` : 'No published releases were found.'}</div>)}
       {installError && <div className="danger-text">Could not install the update: {installError}</div>}
-      {update?.newer && update.can_install && phase === 'idle' && <div className="dim small">okRemote closes to finish the update, which ends open sessions.</div>}
-      {phase === 'ready' && <div className="dim small">The update is installed. Restarting ends open sessions.</div>}
+      {phase !== 'idle' && <div className="update-progress"><progress max={100} value={phase === 'installing' && percent !== null && percent < 100 ? percent : undefined} />
+        <span className="dim2">{phase === 'restarting' ? 'Restarting…' : percent === null || percent >= 100 ? 'Installing…' : `Downloading… ${percent}%`}</span></div>}
+      {update?.newer && update.can_install && phase === 'idle' && <div className="dim small">okRemote restarts to finish the update, which ends open sessions.</div>}
       <div>Codename build. Connection manager for SSH, RDP, VNC and web sessions.</div>
       <div className="codebox selectable">{info?.config_dir}</div>
       {info?.portable && <span className="badge">Portable mode</span>}
